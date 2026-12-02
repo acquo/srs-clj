@@ -3,7 +3,8 @@
   (:require [clojure.data.json :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]
-            [srs.core.hub :as hub])
+            [srs.core.hub :as hub]
+            [srs.core.transcoder :as tx])
   (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer]
            [java.net InetSocketAddress]
            [java.nio.charset StandardCharsets]
@@ -109,6 +110,50 @@
                       (fn [_]
                         {:code    0
                          :clients (hub/snapshot-clients hub)})))
+     (.createContext server "/api/v1/transcoders"
+                     (reify HttpHandler
+                       (handle [_ exchange]
+                         (try
+                           (let [method (.getRequestMethod exchange)
+                                 path   (.getPath (.getRequestURI exchange))
+                                 mgr    (:transcoder hub)]
+                             (case method
+                               "OPTIONS"
+                               (let [hdrs (.getResponseHeaders exchange)]
+                                 (.set hdrs "Access-Control-Allow-Origin" "*")
+                                 (.set hdrs "Access-Control-Allow-Methods" "GET, POST, DELETE, OPTIONS")
+                                 (.set hdrs "Access-Control-Allow-Headers" "Content-Type")
+                                 (.sendResponseHeaders exchange 204 -1)
+                                 (.close exchange))
+
+                               "GET"
+                               (send-json! exchange 200
+                                           {:code    0
+                                            :jobs    (tx/snapshot-jobs mgr)
+                                            :presets (tx/snapshot-presets mgr)})
+
+                               "POST"
+                               (let [body-str (String. (.readAllBytes (.getRequestBody exchange)) StandardCharsets/UTF_8)
+                                     req      (json/read-str body-str :key-fn keyword)
+                                     res      (tx/start-job! mgr @(:rtmp-port hub) (:source req) (:profile req))]
+                                 (if (:ok res)
+                                   (send-json! exchange 200 {:code 0 :job res})
+                                   (send-json! exchange 400 {:code 400 :error (name (:reason res)) :detail res})))
+
+                               "DELETE"
+                               (let [prefix "/api/v1/transcoders/"
+                                     job-id (when (.startsWith path prefix)
+                                              (.substring path (.length prefix)))
+                                     res    (if (seq job-id)
+                                              (tx/stop-job! mgr job-id)
+                                              {:ok false :reason :missing-id})]
+                                 (if (:ok res)
+                                   (send-json! exchange 200 {:code 0 :stopped job-id})
+                                   (send-json! exchange 404 {:code 404 :error (name (:reason res))})))
+
+                               (send-json! exchange 405 {:code 405 :error "Method Not Allowed"})))
+                           (catch Exception e
+                             (send-json! exchange 500 {:code 500 :error (.getMessage e)}))))))
      (.createContext server "/" (static-handler))
      (.setExecutor server (Executors/newVirtualThreadPerTaskExecutor))
      (.start server)

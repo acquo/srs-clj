@@ -10,6 +10,7 @@
            :summary       nil
            :streams       []
            :clients       []
+           :transcoders   []
            :selected      nil     ;; {:app "live" :name "hevc" :url "/live/hevc"}
            :protocol      :flv    ;; :flv or :hls
            :playing?      false
@@ -148,7 +149,29 @@
   (fetch-json! "/api/v1/streams"
                #(swap! state assoc :streams (or (:streams %) [])))
   (fetch-json! "/api/v1/clients"
-               #(swap! state assoc :clients (or (:clients %) []))))
+               #(swap! state assoc :clients (or (:clients %) [])))
+  (fetch-json! "/api/v1/transcoders"
+               #(swap! state assoc :transcoders (or (:jobs %) []))))
+
+(defn start-transcode!
+  [source-url profile]
+  (-> (js/fetch "/api/v1/transcoders"
+                #js {:method "POST"
+                     :headers #js {"Content-Type" "application/json"}
+                     :body (js/JSON.stringify #js {:source source-url :profile profile})})
+      (.then #(.json %))
+      (.then (fn [res]
+               (let [m (js->clj res :keywordize-keys true)]
+                 (when-not (= 0 (:code m))
+                   (swap! state assoc :player-error (str "Transcode error: " (:error m)))))
+               (refresh-all!)))
+      (.catch #(swap! state assoc :player-error (str "Transcode request failed: " %)))))
+
+(defn stop-transcode!
+  [job-id]
+  (-> (js/fetch (str "/api/v1/transcoders/" job-id) #js {:method "DELETE"})
+      (.then #(refresh-all!))
+      (.catch (fn [_] nil))))
 
 (defn- codec-badge
   [codec]
@@ -287,13 +310,55 @@
              [:td (codec-badge (:video_codec s))]
              [:td.mono (format-bytes (:recv_bytes s))]
              [:td
-              [:div {:style {:display "flex" :gap "6px"}}
+              [:div {:style {:display "flex" :flex-wrap "wrap" :gap "5px"}}
                [:button.btn.sm.primary
                 {:on-click #(start-player! s :flv)}
                 "FLV"]
                [:button.btn.sm
                 {:on-click #(start-player! s :hls)}
-                "HLS"]]]]))]]]]))
+                "HLS"]
+               [:button.btn.sm
+                {:title "Transcode to 480p H.264"
+                 :on-click #(start-transcode! (:url s) "480p")}
+                "→480p"]
+               (when (= "hevc" (:video_codec s))
+                 [:button.btn.sm
+                  {:title "Transcode HEVC to browser-compatible H.264"
+                   :on-click #(start-transcode! (:url s) "h264")}
+                  "→H.264"])]]]))]]]]))
+
+(defn- transcoders-view
+  []
+  (let [{:keys [transcoders]} @state]
+    [:div.card {:style {:margin-bottom "18px"}}
+     [:div.card-header
+      [:span.card-title (str "Active Transcoders (" (count transcoders) ")")]
+      [:span.tag "FFmpeg"]]
+     [:div {:style {:overflow-x "auto"}}
+      [:table
+       [:thead
+        [:tr
+         [:th "ID"]
+         [:th "Source → Target"]
+         [:th "Profile"]
+         [:th "Status"]
+         [:th "Alive"]
+         [:th "Action"]]]
+       [:tbody
+        (if (empty? transcoders)
+          [:tr [:td.empty-row {:col-span 6} "No active transcoding jobs. Click →480p or →H.264 on any stream."]]
+          (for [j transcoders]
+            ^{:key (:id j)}
+            [:tr
+             [:td.mono (:id j)]
+             [:td.mono (str (:source_key j) " → " (:target_key j))]
+             [:td [:span.badge.avc (str (:profile j) " (" (:vcodec j) ")")]]
+             [:td [:span.badge.live (:status j)]]
+             [:td.mono (format-duration (:alive_ms j))]
+             [:td
+              [:button.btn.sm.danger
+               {:on-click #(stop-transcode! (:id j))}
+               "Stop"]]]))]]]]))
 
 (defn- clients-view
   []
@@ -332,6 +397,7 @@
    [:div.main-grid
     [player-view]
     [streams-view]]
+   [transcoders-view]
    [clients-view]])
 
 (defonce ^:private root (atom nil))

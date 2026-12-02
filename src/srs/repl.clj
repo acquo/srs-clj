@@ -8,6 +8,7 @@
   (:require [clojure.java.io :as io]
             [nrepl.server :as nrepl-server]
             [srs.core.hub :as hub]
+            [srs.core.transcoder :as tx]
             [srs.hls.segmenter :as hls]))
 
 (defonce current-system (atom nil))
@@ -76,6 +77,27 @@
   "Dynamically update WebHook URLs at runtime (e.g. {:on-publish \"http://...\"})."
   [new-hooks]
   (swap! (:hooks (:hub (require-sys!))) merge new-hooks))
+
+(defn transcoders
+  "List active FFmpeg transcoding jobs."
+  []
+  (tx/snapshot-jobs (:transcoder (:hub (require-sys!)))))
+
+(defn start-transcode!
+  "Start an on-demand transcoding job (e.g. (srs.repl/start-transcode! \"/live/hevc\" :h264))."
+  [source-key profile]
+  (let [h (:hub (require-sys!))]
+    (tx/start-job! (:transcoder h) @(:rtmp-port h) source-key profile)))
+
+(defn stop-transcode!
+  "Stop a running transcoding job by id (e.g. \"tx-1\")."
+  [job-id]
+  (tx/stop-job! (:transcoder (:hub (require-sys!))) job-id))
+
+(defn set-auto-transcode!
+  "Set automatic transcoding profiles for new streams (e.g. [\"480p\"] or [])."
+  [profiles]
+  (reset! (:auto-profiles (:transcoder (:hub (require-sys!)))) (mapv name profiles)))
 
 (defn drop-publisher!
   "Forcibly stop the active publisher on a stream key (live ops helper)."

@@ -2,6 +2,7 @@
   "Main entry point for srs-clj (Simple Realtime Server in Clojure)."
   (:require [srs.config :as config]
             [srs.core.hub :as hub]
+            [srs.core.transcoder :as tx]
             [srs.http.api :as http-api]
             [srs.http.flv :as http-flv]
             [srs.repl :as srs-repl]
@@ -14,6 +15,7 @@
   (let [h          (hub/create-hub cfg)
         ports-atom (atom {})
         rtmp       (rtmp-server/start-server! h cfg)
+        _          (reset! (:rtmp-port h) (:port rtmp))
         flv        (http-flv/start-flv-server! h cfg)
         nrepl      (when (:nrepl-enabled? cfg)
                      (srs-repl/start-nrepl! cfg))
@@ -28,6 +30,7 @@
                     :api    api
                     :nrepl  nrepl
                     :stop!  (fn []
+                              (tx/stop-all! (:transcoder h))
                               (when nrepl ((:stop! nrepl)))
                               ((:stop! flv))
                               ((:stop! rtmp))

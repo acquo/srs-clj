@@ -2,6 +2,7 @@
   "Live Stream Hub (analogous to SRS SrsLiveSource).
    Manages active streams, publishers, players, GOP cache, and client/stream telemetry."
   (:require [srs.core.gop-cache :as gop]
+            [srs.core.transcoder :as tx]
             [srs.hls.segmenter :as hls])
   (:import [java.util.concurrent LinkedBlockingQueue]
            [java.util.concurrent.atomic AtomicLong]))
@@ -12,6 +13,8 @@
   [config]
   {:config     config
    :hooks      (atom (or (:hooks config) {}))
+   :transcoder (tx/create-manager config)
+   :rtmp-port  (atom (:rtmp-port config))
    :started-at (System/currentTimeMillis)
    :client-seq (AtomicLong. 0)
    :clients    (atom {})
@@ -104,6 +107,7 @@
         (update-client! hub client-id {:type   "fmle-publish"
                                        :app    (:app stream-info)
                                        :stream (:name stream-info)})
+        (tx/on-publish-start! (:transcoder hub) @(:rtmp-port hub) (:stream-key stream-info))
         {:ok true :stream stream})
       {:ok false :reason :already-publishing})))
 
@@ -116,6 +120,7 @@
         (reset! (:publisher stream) nil)
         (swap! (:gop-cache stream) gop/clear-cache)
         (hls/clear! (:hls stream))
+        (tx/on-publish-stop! (:transcoder hub) stream-key)
         ;; Notify players of unpublish event
         (doseq [[_ {:keys [^LinkedBlockingQueue queue]}] @(:players stream)]
           (.offer queue {:event :unpublish}))

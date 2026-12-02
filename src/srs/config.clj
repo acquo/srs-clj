@@ -8,10 +8,12 @@
    :http-api-port     1985
    :http-flv-host     "0.0.0.0"
    :http-flv-port     8080
-   :hls-enabled?      true
-   :hls-fragment-ms   2000
-   :hls-window-size   5
-   :hooks             {:on-publish   nil
+   :hls-enabled?       true
+   :hls-fragment-ms    2000
+   :hls-window-size    5
+   :ffmpeg-bin         "ffmpeg"
+   :transcode-profiles []
+   :hooks              {:on-publish   nil
                        :on-unpublish nil
                        :on-play      nil
                        :on-stop      nil
@@ -24,8 +26,8 @@
    :peer-bandwidth    2500000
    :gop-cache?        true
    :max-gop-frames    300
-   :player-queue-size 512
-   :version           "0.5.0-clj"})
+   :player-queue-size  512
+   :version            "0.6.0-clj"})
 
 (defn parse-args
   "Parse CLI flags for ports, HLS, WebHooks, and nREPL."
@@ -45,6 +47,8 @@
           "--no-hls"            (recur (assoc cfg :hls-enabled? false) more)
           "--hls-fragment-ms"   (recur (assoc cfg :hls-fragment-ms (parse-long (first more))) (rest more))
           "--hls-window"        (recur (assoc cfg :hls-window-size (parse-long (first more))) (rest more))
+          "--transcode"         (recur (update cfg :transcode-profiles conj (first more)) (rest more))
+          "--ffmpeg-bin"        (recur (assoc cfg :ffmpeg-bin (first more)) (rest more))
           "--hook-on-publish"   (recur (assoc-in cfg [:hooks :on-publish] (first more)) (rest more))
           "--hook-on-unpublish" (recur (assoc-in cfg [:hooks :on-unpublish] (first more)) (rest more))
           "--hook-on-play"      (recur (assoc-in cfg [:hooks :on-play] (first more)) (rest more))
