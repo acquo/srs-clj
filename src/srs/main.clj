@@ -1,0 +1,52 @@
+(ns srs.main
+  "Main entry point for srs-clj (Simple Realtime Server in Clojure)."
+  (:require [srs.config :as config]
+            [srs.core.hub :as hub]
+            [srs.http.api :as http-api]
+            [srs.http.flv :as http-flv]
+            [srs.repl :as srs-repl]
+            [srs.rtmp.server :as rtmp-server])
+  (:gen-class))
+
+(defn start-system!
+  "Start the complete srs-clj system (Hub + RTMP + HTTP-FLV + HTTP API + optional nREPL)."
+  [cfg]
+  (let [h     (hub/create-hub cfg)
+        rtmp  (rtmp-server/start-server! h cfg)
+        flv   (http-flv/start-flv-server! h cfg)
+        api   (http-api/start-api! h cfg)
+        nrepl (when (:nrepl-enabled? cfg)
+                (srs-repl/start-nrepl! cfg))
+        sys   {:config cfg
+               :hub    h
+               :rtmp   rtmp
+               :flv    flv
+               :api    api
+               :nrepl  nrepl
+               :stop!  (fn []
+                         (when nrepl ((:stop! nrepl)))
+                         ((:stop! flv))
+                         ((:stop! rtmp))
+                         ((:stop! api)))}]
+    (srs-repl/set-system! sys)
+    sys))
+
+(defn -main
+  [& args]
+  (let [cfg (-> (config/parse-args args)
+                (assoc :write-nrepl-port-file? true))
+        sys (start-system! cfg)]
+    (println (str "srs-clj " (:version cfg) " started"))
+    (println (str "  RTMP listen : rtmp://" (:rtmp-host cfg) ":" (:port (:rtmp sys)) "/live/<stream>"))
+    (println (str "  HTTP-FLV    : http://" (:http-flv-host cfg) ":" (:port (:flv sys)) "/live/<stream>.flv"))
+    (println (str "  HLS         : http://" (:http-flv-host cfg) ":" (:port (:flv sys)) "/live/<stream>.m3u8"))
+    (println (str "  HTTP API    : http://" (:http-api-host cfg) ":" (:port (:api sys)) "/api/v1/streams"))
+    (when-let [nr (:nrepl sys)]
+      (println (str "  nREPL       : nrepl://" (:host nr) ":" (:port nr) " (use srs.repl/status, streams, clients, gop-info)")))
+    (.addShutdownHook
+     (Runtime/getRuntime)
+     (Thread. ^Runnable (fn []
+                          (println "Shutting down srs-clj...")
+                          ((:stop! sys)))))
+    ;; Block main thread until interrupted
+    @(promise)))

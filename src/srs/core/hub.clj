@@ -1,0 +1,214 @@
+(ns srs.core.hub
+  "Live Stream Hub (analogous to SRS SrsLiveSource).
+   Manages active streams, publishers, players, GOP cache, and client/stream telemetry."
+  (:require [srs.core.gop-cache :as gop]
+            [srs.hls.segmenter :as hls])
+  (:import [java.util.concurrent LinkedBlockingQueue]
+           [java.util.concurrent.atomic AtomicLong]))
+
+(set! *warn-on-reflection* true)
+
+(defn create-hub
+  [config]
+  {:config     config
+   :hooks      (atom (or (:hooks config) {}))
+   :started-at (System/currentTimeMillis)
+   :client-seq (AtomicLong. 0)
+   :clients    (atom {})
+   :streams    (atom {})})
+
+(defn normalize-stream-key
+  "Build canonical stream key '/<app>/<name>' stripping query params from stream name."
+  [app stream-name]
+  (let [clean-app  (.replaceAll (str (or app "live")) "^/+|/+$" "")
+        ^String raw-name (first (.split (str (or stream-name "")) "\\?" 2))
+        clean-name (.replaceAll raw-name "^/+|/+$" "")]
+    {:stream-key (str "/" clean-app "/" clean-name)
+     :app        clean-app
+     :name       clean-name}))
+
+(defn register-client!
+  "Register a new TCP client connection and return its unique client-id."
+  [hub {:keys [ip port]}]
+  (let [cid (str "c-" (.incrementAndGet ^AtomicLong (:client-seq hub)))]
+    (swap! (:clients hub) assoc cid
+           {:id         cid
+            :ip         ip
+            :port       port
+            :type       "connecting"
+            :app        nil
+            :stream     nil
+            :tc-url     nil
+            :started-at (System/currentTimeMillis)
+            :bytes-in   0
+            :bytes-out  0})
+    cid))
+
+(defn update-client!
+  [hub client-id kvs]
+  (swap! (:clients hub)
+         (fn [m]
+           (if (contains? m client-id)
+             (update m client-id merge kvs)
+             m))))
+
+(defn unregister-client!
+  [hub client-id]
+  (swap! (:clients hub) dissoc client-id))
+
+(defn- get-or-create-stream!
+  [hub {:keys [stream-key app name]}]
+  (let [streams-atom (:streams hub)]
+    (or (get @streams-atom stream-key)
+        (let [new-stream {:id        stream-key
+                          :app       app
+                          :name      name
+                          :publisher (atom nil)
+                          :players   (atom {})
+                          :gop-cache (atom (gop/create-cache (:config hub)))
+                          :hls       (hls/create-segmenter name (:config hub))
+                          :stats     (atom {:frames-in 0 :bytes-in 0 :bytes-out 0})}]
+          (get (swap! streams-atom
+                      (fn [m]
+                        (if (contains? m stream-key)
+                          m
+                          (assoc m stream-key new-stream))))
+               stream-key)))))
+
+(defn- maybe-cleanup-stream!
+  [hub stream-key]
+  (when-let [s (get @(:streams hub) stream-key)]
+    (when (and (nil? @(:publisher s))
+               (empty? @(:players s)))
+      (swap! (:streams hub)
+             (fn [m]
+               (if-let [cur (get m stream-key)]
+                 (if (and (nil? @(:publisher cur))
+                          (empty? @(:players cur)))
+                   (dissoc m stream-key)
+                   m)
+                 m))))))
+
+(defn publish-start!
+  "Claim publisher ownership of a stream. Returns {:ok true :stream stream}
+   or {:ok false :reason :already-publishing}."
+  [hub stream-info client-id]
+  (let [stream   (get-or-create-stream! hub stream-info)
+        pub-atom (:publisher stream)
+        claimed? (compare-and-set! pub-atom nil {:client-id  client-id
+                                                 :started-at (System/currentTimeMillis)})]
+    (if claimed?
+      (do
+        (swap! (:gop-cache stream) gop/clear-cache)
+        (hls/clear! (:hls stream))
+        (update-client! hub client-id {:type   "fmle-publish"
+                                       :app    (:app stream-info)
+                                       :stream (:name stream-info)})
+        {:ok true :stream stream})
+      {:ok false :reason :already-publishing})))
+
+(defn publish-stop!
+  "Release publisher ownership of a stream and notify connected players."
+  [hub stream-key client-id]
+  (when-let [stream (get @(:streams hub) stream-key)]
+    (let [cur @(:publisher stream)]
+      (when (= (:client-id cur) client-id)
+        (reset! (:publisher stream) nil)
+        (swap! (:gop-cache stream) gop/clear-cache)
+        (hls/clear! (:hls stream))
+        ;; Notify players of unpublish event
+        (doseq [[_ {:keys [^LinkedBlockingQueue queue]}] @(:players stream)]
+          (.offer queue {:event :unpublish}))
+        (maybe-cleanup-stream! hub stream-key)))))
+
+(defn broadcast!
+  "Update GOP cache, feed HLS segmenter, and enqueue a media/metadata packet to all subscribed players.
+   Uses non-blocking offer so slow consumers never stall the publisher."
+  [hub stream-key {:keys [^bytes payload] :as packet}]
+  (when-let [stream (get @(:streams hub) stream-key)]
+    (let [plen (if payload (alength payload) 0)]
+      (swap! (:gop-cache stream) gop/update-cache packet)
+      (hls/ingest-packet! (:hls stream) packet)
+      (swap! (:stats stream)
+             (fn [st]
+               (-> st
+                   (update :frames-in inc)
+                   (update :bytes-in + plen))))
+      (doseq [[_ {:keys [^LinkedBlockingQueue queue]}] @(:players stream)]
+        (when-not (.offer queue packet)
+          ;; Queue full: drop oldest frame and offer newest to keep latency low
+          (.poll queue)
+          (.offer queue packet))))))
+
+(defn get-stream-hls
+  "Return the HLS segmenter atom for stream-key, or nil if stream does not exist."
+  [hub stream-key]
+  (when-let [s (get @(:streams hub) stream-key)]
+    (:hls s)))
+
+(defn subscribe!
+  "Subscribe a player to a stream. Returns {:stream stream :queue LinkedBlockingQueue}.
+   Immediately enqueues cached metadata, sequence headers, and latest GOP frames."
+  [hub stream-info client-id]
+  (let [stream (get-or-create-stream! hub stream-info)
+        qsize  (int (get-in hub [:config :player-queue-size] 512))
+        queue  (LinkedBlockingQueue. qsize)
+        replay (gop/replay-packets @(:gop-cache stream))]
+    (doseq [pkt replay]
+      (.offer queue pkt))
+    (swap! (:players stream) assoc client-id {:client-id  client-id
+                                              :queue      queue
+                                              :started-at (System/currentTimeMillis)})
+    (update-client! hub client-id {:type   "rtmp-play"
+                                   :app    (:app stream-info)
+                                   :stream (:name stream-info)})
+    {:stream stream :queue queue}))
+
+(defn unsubscribe!
+  "Unsubscribe a player from a stream."
+  [hub stream-key client-id]
+  (when-let [stream (get @(:streams hub) stream-key)]
+    (swap! (:players stream) dissoc client-id)
+    (maybe-cleanup-stream! hub stream-key)))
+
+(defn snapshot-streams
+  "Return SRS-style stream list for HTTP API."
+  [hub]
+  (mapv (fn [[_ s]]
+          (let [pub   @(:publisher s)
+                stats @(:stats s)
+                pl    @(:players s)]
+            {:id        (:id s)
+             :name      (:name s)
+             :app       (:app s)
+             :url       (:id s)
+             :clients   (+ (if pub 1 0) (count pl))
+             :publish   {:active (boolean pub)
+                         :cid    (:client-id pub)}
+             :frames_in (:frames-in stats)
+             :recv_bytes (:bytes-in stats)}))
+        @(:streams hub)))
+
+(defn snapshot-clients
+  "Return SRS-style client list for HTTP API."
+  [hub]
+  (mapv (fn [[_ c]]
+          {:id        (:id c)
+           :ip        (:ip c)
+           :port      (:port c)
+           :type      (:type c)
+           :app       (:app c)
+           :stream    (:stream c)
+           :tcUrl     (:tc-url c)
+           :alive_ms  (- (System/currentTimeMillis) ^long (:started-at c))
+           :recv_bytes (:bytes-in c)
+           :send_bytes (:bytes-out c)})
+        @(:clients hub)))
+
+(defn snapshot-summary
+  "Return server summary for HTTP API."
+  [hub]
+  {:version   (get-in hub [:config :version])
+   :uptime_ms (- (System/currentTimeMillis) ^long (:started-at hub))
+   :streams   (count @(:streams hub))
+   :clients   (count @(:clients hub))})
