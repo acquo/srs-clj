@@ -64,3 +64,39 @@
            (http-flv/parse-ts-path "/live/demo-12.ts")))
     (is (= {:stream-key "/live/my-stream" :app "live" :name "my-stream" :seq 3}
            (http-flv/parse-ts-path "/live/my-stream-3.ts")))))
+
+(deftest ertmp-hevc-ts-muxer-and-hls-test
+  (testing "Parse E-RTMP HEVCDecoderConfigurationRecord, build HEVC PMT (0x24), and mux HLS segment"
+    (let [pmt-hevc (ts/build-pmt-packet 0 ts/stream-type-hevc)
+          ;; 5-byte E-RTMP SequenceStart ('hvc1') + 23-byte HEVCDecoderConfigurationRecord header
+          ;; + 3 arrays: VPS (type 32, 3 bytes), SPS (type 33, 3 bytes), PPS (type 34, 2 bytes)
+          hevc-seq (byte-array
+                    (map unchecked-byte
+                         (concat
+                          [0x90 0x68 0x76 0x63 0x31]
+                          (repeat 21 0x00)
+                          [0xFF ;; lengthSizeMinusOne = 3 -> 4 bytes
+                           0x03 ;; numOfArrays = 3
+                           32 0x00 0x01 0x00 0x03 0x40 0x01 0x0C
+                           33 0x00 0x01 0x00 0x03 0x42 0x01 0x01
+                           34 0x00 0x01 0x00 0x02 0x44 0x01])))
+          cfg      (ts/parse-hevc-config hevc-seq)
+          ;; E-RTMP CodedFramesX (0x93) keyframe with 1 4-byte length-prefixed IDR NALU
+          kf-x     (byte-array (map unchecked-byte [0x93 0x68 0x76 0x63 0x31 0x00 0x00 0x00 0x04 0x26 0x01 0xAF 0x00]))
+          ;; E-RTMP CodedFrames (0x91) with CTS = 33ms
+          kf-cts   (byte-array (map unchecked-byte [0x91 0x68 0x76 0x63 0x31 0x00 0x00 0x21 0x00 0x00 0x00 0x04 0x26 0x01 0xAF 0x00]))
+          s        (seg/create-segmenter "hevc-demo" {:hls-enabled? true :hls-fragment-ms 1000 :hls-window-size 3})]
+      (is (= 0x24 (bit-and (aget pmt-hevc 17) 0xFF)))
+      (is (= 4 (:nal-len-size cfg)))
+      (is (= 3 (count (:param-sets cfg))))
+      (is (= 0 (ts/read-hevc-cts kf-x)))
+      (is (= 33 (ts/read-hevc-cts kf-cts)))
+      (seg/ingest-packet! s {:message-type-id proto/msg-video :timestamp 0 :payload hevc-seq})
+      (seg/ingest-packet! s {:message-type-id proto/msg-video :timestamp 0 :payload kf-x})
+      (seg/ingest-packet! s {:message-type-id proto/msg-video :timestamp 1200 :payload kf-cts})
+      (let [summary (seg/hls-summary s)
+            seg0    (seg/get-segment-bytes s 0)]
+        (is (= :hevc (:video-codec summary)))
+        (is (true? (:has-hevc-cfg? summary)))
+        (is (some? seg0))
+        (is (zero? (mod (alength seg0) 188)))))))

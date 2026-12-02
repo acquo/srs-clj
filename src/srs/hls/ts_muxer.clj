@@ -12,11 +12,18 @@
 (def ^:const pid-video 0x0100)
 (def ^:const pid-audio 0x0101)
 
+(def ^:const stream-type-avc  0x1B)
+(def ^:const stream-type-hevc 0x24)
+(def ^:const stream-type-aac  0x0F)
+
 (def ^:private ^"[B" annex-b-start-code
   (byte-array [(byte 0) (byte 0) (byte 0) (byte 1)]))
 
 (def ^:private ^"[B" h264-aud
   (byte-array [(byte 0) (byte 0) (byte 0) (byte 1) (byte 9) (unchecked-byte 0xF0)]))
+
+(def ^:private ^"[B" h265-aud
+  (byte-array [(byte 0) (byte 0) (byte 0) (byte 1) (byte 0x46) (byte 0x01) (byte 0x50)]))
 
 (defn mpeg-crc32
   "Compute MPEG-2 CRC32 (polynomial 0x04C11DB7, init 0xFFFFFFFF, no final XOR)."
@@ -78,46 +85,48 @@
     pkt))
 
 (defn build-pmt-packet
-  "Build a 188-byte MPEG-TS PMT packet declaring H.264 (0x0100) and AAC (0x0101)."
-  ^bytes [^long cc]
-  (let [pkt (byte-array ts-packet-size)]
-    ;; TS Header (PID = 0x1000)
-    (aset-byte pkt 0 (byte 0x47))
-    (aset-byte pkt 1 (byte 0x50)) ;; PUSI=1, PID high=0x10
-    (aset-byte pkt 2 (byte 0x00)) ;; PID low=0x00
-    (aset-byte pkt 3 (unchecked-byte (bit-or 0x10 (bit-and cc 0x0F))))
-    ;; Pointer field
-    (aset-byte pkt 4 (byte 0x00))
-    ;; PMT section (starts at offset 5, 22 bytes before CRC)
-    (aset-byte pkt 5  (byte 0x02)) ;; table_id = 2
-    (aset-byte pkt 6  (unchecked-byte 0xB0))
-    (aset-byte pkt 7  (byte 0x17)) ;; section_length = 23
-    (aset-byte pkt 8  (byte 0x00))
-    (aset-byte pkt 9  (byte 0x01)) ;; program_number = 1
-    (aset-byte pkt 10 (unchecked-byte 0xC1))
-    (aset-byte pkt 11 (byte 0x00))
-    (aset-byte pkt 12 (byte 0x00))
-    ;; PCR PID = 0x0100
-    (aset-byte pkt 13 (unchecked-byte 0xE1))
-    (aset-byte pkt 14 (byte 0x00))
-    ;; program_info_length = 0
-    (aset-byte pkt 15 (unchecked-byte 0xF0))
-    (aset-byte pkt 16 (byte 0x00))
-    ;; Stream 1: H.264/AVC (0x1B) on PID 0x0100
-    (aset-byte pkt 17 (byte 0x1B))
-    (aset-byte pkt 18 (unchecked-byte 0xE1))
-    (aset-byte pkt 19 (byte 0x00))
-    (aset-byte pkt 20 (unchecked-byte 0xF0))
-    (aset-byte pkt 21 (byte 0x00))
-    ;; Stream 2: AAC ADTS (0x0F) on PID 0x0101
-    (aset-byte pkt 22 (byte 0x0F))
-    (aset-byte pkt 23 (unchecked-byte 0xE1))
-    (aset-byte pkt 24 (byte 0x01))
-    (aset-byte pkt 25 (unchecked-byte 0xF0))
-    (aset-byte pkt 26 (byte 0x00))
-    (write-u32-be! pkt 27 (mpeg-crc32 pkt 5 22))
-    (fill-ff! pkt 31)
-    pkt))
+  "Build a 188-byte MPEG-TS PMT packet declaring Video (AVC 0x1B or HEVC 0x24) on 0x0100 and AAC on 0x0101."
+  ^bytes
+  ([^long cc] (build-pmt-packet cc stream-type-avc))
+  ([^long cc ^long video-stream-type]
+   (let [pkt (byte-array ts-packet-size)]
+     ;; TS Header (PID = 0x1000)
+     (aset-byte pkt 0 (byte 0x47))
+     (aset-byte pkt 1 (byte 0x50)) ;; PUSI=1, PID high=0x10
+     (aset-byte pkt 2 (byte 0x00)) ;; PID low=0x00
+     (aset-byte pkt 3 (unchecked-byte (bit-or 0x10 (bit-and cc 0x0F))))
+     ;; Pointer field
+     (aset-byte pkt 4 (byte 0x00))
+     ;; PMT section (starts at offset 5, 22 bytes before CRC)
+     (aset-byte pkt 5  (byte 0x02)) ;; table_id = 2
+     (aset-byte pkt 6  (unchecked-byte 0xB0))
+     (aset-byte pkt 7  (byte 0x17)) ;; section_length = 23
+     (aset-byte pkt 8  (byte 0x00))
+     (aset-byte pkt 9  (byte 0x01)) ;; program_number = 1
+     (aset-byte pkt 10 (unchecked-byte 0xC1))
+     (aset-byte pkt 11 (byte 0x00))
+     (aset-byte pkt 12 (byte 0x00))
+     ;; PCR PID = 0x0100
+     (aset-byte pkt 13 (unchecked-byte 0xE1))
+     (aset-byte pkt 14 (byte 0x00))
+     ;; program_info_length = 0
+     (aset-byte pkt 15 (unchecked-byte 0xF0))
+     (aset-byte pkt 16 (byte 0x00))
+     ;; Stream 1: Video (AVC 0x1B or HEVC 0x24) on PID 0x0100
+     (aset-byte pkt 17 (unchecked-byte video-stream-type))
+     (aset-byte pkt 18 (unchecked-byte 0xE1))
+     (aset-byte pkt 19 (byte 0x00))
+     (aset-byte pkt 20 (unchecked-byte 0xF0))
+     (aset-byte pkt 21 (byte 0x00))
+     ;; Stream 2: AAC ADTS (0x0F) on PID 0x0101
+     (aset-byte pkt 22 (byte stream-type-aac))
+     (aset-byte pkt 23 (unchecked-byte 0xE1))
+     (aset-byte pkt 24 (byte 0x01))
+     (aset-byte pkt 25 (unchecked-byte 0xF0))
+     (aset-byte pkt 26 (byte 0x00))
+     (write-u32-be! pkt 27 (mpeg-crc32 pkt 5 22))
+     (fill-ff! pkt 31)
+     pkt)))
 
 ;; --- AVC (H.264) AVCC -> Annex-B ---
 
@@ -203,6 +212,100 @@
         raw
         (- raw 0x1000000)))
     0))
+
+;; --- HEVC (H.265) HVCC -> Annex-B (E-RTMP & Legacy) ---
+
+(defn parse-hevc-config
+  "Parse HEVCDecoderConfigurationRecord starting at byte 5 of an E-RTMP or legacy HEVC sequence header.
+   Returns {:nal-len-size :param-sets [byte[] ...]} containing VPS/SPS/PPS NALUs, or nil."
+  [^bytes payload]
+  (when (and payload (>= (alength payload) 28))
+    (let [nal-len-size (inc (bit-and (long (aget payload 26)) 0x03))
+          num-arrays   (bit-and (long (aget payload 27)) 0xFF)
+          plen         (alength payload)]
+      (loop [idx   28
+             rem-a num-arrays
+             psets []]
+        (if (and (pos? rem-a) (<= (+ idx 3) plen))
+          (let [nal-type  (bit-and (long (aget payload idx)) 0x3F)
+                num-nalus (bit-or (bit-shift-left (bit-and (long (aget payload (+ idx 1))) 0xFF) 8)
+                                  (bit-and (long (aget payload (+ idx 2))) 0xFF))
+                keep?     (or (= nal-type 32) (= nal-type 33) (= nal-type 34))]
+            (let [[next-idx next-psets]
+                  (loop [nidx (+ idx 3)
+                         rem-n num-nalus
+                         acc   psets]
+                    (if (and (pos? rem-n) (<= (+ nidx 2) plen))
+                      (let [nlen  (bit-or (bit-shift-left (bit-and (long (aget payload nidx)) 0xFF) 8)
+                                          (bit-and (long (aget payload (+ nidx 1))) 0xFF))
+                            start (+ nidx 2)]
+                        (if (<= (+ start nlen) plen)
+                          (let [next-acc (if keep?
+                                           (let [buf (byte-array nlen)]
+                                             (System/arraycopy payload start buf 0 nlen)
+                                             (conj acc buf))
+                                           acc)]
+                            (recur (+ start nlen) (dec rem-n) next-acc))
+                          [plen acc]))
+                      [nidx acc]))]
+              (recur (long next-idx) (dec rem-a) next-psets)))
+          {:nal-len-size nal-len-size
+           :param-sets   psets})))))
+
+(defn read-hevc-cts
+  "Read signed 24-bit composition time offset (ms) from an E-RTMP or legacy HEVC video payload."
+  ^long [^bytes payload]
+  (if (and payload (>= (alength payload) 5))
+    (let [b0  (bit-and (long (aget payload 0)) 0xFF)
+          ex? (not= 0 (bit-and b0 0x80))]
+      (if ex?
+        (let [pkt-type (bit-and b0 0x0F)]
+          (if (and (= pkt-type 1) (>= (alength payload) 8))
+            (let [raw (bit-or (bit-shift-left (bit-and (long (aget payload 5)) 0xFF) 16)
+                              (bit-shift-left (bit-and (long (aget payload 6)) 0xFF) 8)
+                              (bit-and (long (aget payload 7)) 0xFF))]
+              (if (zero? (bit-and raw 0x800000)) raw (- raw 0x1000000)))
+            0))
+        (read-avc-cts payload)))
+    0))
+
+(defn hevc-rtmp->annex-b
+  "Convert an E-RTMP (PacketType 1 or 3) or legacy HEVC video payload into Annex-B elementary stream bytes.
+   Prepends HEVC AUD, and on keyframes prepends VPS/SPS/PPS from hevc-cfg."
+  ^bytes [^bytes payload hevc-cfg keyframe?]
+  (when (and payload (>= (alength payload) 5))
+    (let [b0           (bit-and (long (aget payload 0)) 0xFF)
+          ex?          (not= 0 (bit-and b0 0x80))
+          pkt-type     (bit-and b0 0x0F)
+          start-offset (long (cond
+                               (not ex?)        5
+                               (= pkt-type 1)   8 ;; 1 hdr + 4 FourCC + 3 CTS
+                               (= pkt-type 3)   5 ;; 1 hdr + 4 FourCC (CodedFramesX, no CTS)
+                               :else            -1))]
+      (when (and (>= start-offset 0) (< start-offset (alength payload)))
+        (let [nal-len-size (long (or (:nal-len-size hevc-cfg) 4))
+              plen         (alength payload)
+              baos         (ByteArrayOutputStream. (+ plen 96))]
+          (.write baos h265-aud)
+          (when (and keyframe? hevc-cfg)
+            (doseq [ps (:param-sets hevc-cfg)]
+              (let [^bytes pb ps]
+                (.write baos annex-b-start-code)
+                (.write baos pb))))
+          (loop [idx start-offset]
+            (when (<= (+ idx nal-len-size) plen)
+              (let [nlen (loop [k 0 acc 0]
+                           (if (< k nal-len-size)
+                             (recur (inc k)
+                                    (bit-or (bit-shift-left acc 8)
+                                            (bit-and (long (aget payload (+ idx k))) 0xFF)))
+                             acc))
+                    start (+ idx nal-len-size)]
+                (when (and (pos? nlen) (<= (+ start nlen) plen))
+                  (.write baos annex-b-start-code)
+                  (.write baos payload (int start) (int nlen))
+                  (recur (long (+ start nlen)))))))
+          (.toByteArray baos))))))
 
 ;; --- AAC AudioSpecificConfig -> ADTS ---
 

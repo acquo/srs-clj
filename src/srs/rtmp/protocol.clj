@@ -118,19 +118,27 @@
     :message-stream-id stream-id
     :payload           (amf0/encode-all values)}))
 
+(def supported-fourcc-list
+  "Enhanced RTMP FourCC codecs supported by srs-clj."
+  ["hvc1" "av01" "vp09"])
+
 (defn connect-result-msg
-  [tx-id object-encoding]
-  (command-msg
-   0
-   ["_result"
-    (double (or tx-id 1))
-    {"fmsVer"       "FMS/3,5,3,888"
-     "capabilities" 127.0
-     "mode"         1.0}
-    {"level"          "status"
-     "code"           "NetConnection.Connect.Success"
-     "description"    "Connection succeeded."
-     "objectEncoding" (double (or object-encoding 0))}]))
+  ([tx-id object-encoding] (connect-result-msg tx-id object-encoding nil))
+  ([tx-id object-encoding client-fourcc-list]
+   (let [info (cond-> {"level"          "status"
+                       "code"           "NetConnection.Connect.Success"
+                       "description"    "Connection succeeded."
+                       "objectEncoding" (double (or object-encoding 0))}
+                (seq client-fourcc-list)
+                (assoc "fourCcList" supported-fourcc-list))]
+     (command-msg
+      0
+      ["_result"
+       (double (or tx-id 1))
+       {"fmsVer"       "FMS/3,5,3,888"
+        "capabilities" 127.0
+        "mode"         1.0}
+       info]))))
 
 (defn result-msg
   ([tx-id] (result-msg tx-id nil nil))

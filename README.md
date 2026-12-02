@@ -4,9 +4,9 @@ A clean-room Clojure rewrite of [ossrs/srs](https://github.com/ossrs/srs) (Simpl
 
 ## Features
 
-- **RTMP 1.0 Server** — Simple Handshake, Chunk Stream (`fmt 0/1/2/3`, extended timestamps, dynamic chunk size), pure Clojure AMF0 codec, publish/play state machine, and SRS-style GOP Cache (metadata, AVC/HEVC/AAC sequence headers, instant startup).
-- **HTTP-FLV Live Streaming** — Low-latency `GET /<app>/<stream>.flv` with FLV muxing, timestamp rebasing, and CORS headers.
-- **HLS Live Streaming** — Pure Clojure MPEG-TS muxer (MPEG-2 CRC32, PAT/PMT, H.264 AVCC→Annex-B, AAC→ADTS, PES/PCR) serving rolling `GET /<app>/<stream>.m3u8` playlists and `GET /<app>/<stream>-<seq>.ts` segments from memory.
+- **RTMP 1.0 & Enhanced RTMP (E-RTMP) Server** — Simple Handshake, Chunk Stream (`fmt 0/1/2/3`, extended timestamps, dynamic chunk size), pure Clojure AMF0 codec, FourCC negotiation (`hvc1`, `av01`, `vp09`), HEVC (H.265) & AVC (H.264) support, and atomic SRS-style GOP Cache.
+- **HTTP-FLV Live Streaming** — Low-latency `GET /<app>/<stream>.flv` (H.264 & Enhanced FLV HEVC) with FLV muxing, timestamp rebasing, and CORS headers.
+- **HLS Live Streaming** — Pure Clojure MPEG-TS muxer (MPEG-2 CRC32, PAT/PMT with AVC `0x1B` & HEVC `0x24`, AVCC/HVCC→Annex-B, AAC→ADTS, PES/PCR) serving rolling `GET /<app>/<stream>.m3u8` playlists and `GET /<app>/<stream>-<seq>.ts` segments from memory.
 - **SRS-Compatible HTTP WebHooks** — `on_publish`, `on_unpublish`, `on_play`, `on_stop` JSON callbacks (`{"code": 0}` allow gate for publish/play, async notifications for unpublish/stop).
 - **SRS-Compatible HTTP Status API** — `/api/v1/versions`, `/api/v1/summaries`, `/api/v1/streams`, `/api/v1/clients`.
 - **Embedded nREPL** — Live runtime inspection and operations (`srs.repl/status`, `streams`, `clients`, `gop-info`, `hls-info`, `hooks`, `set-hooks!`, `drop-publisher!`).
@@ -51,25 +51,32 @@ clojure -M:run \
   --hls-window 5
 ```
 
-### Publish a live stream with FFmpeg
+### Publish a live stream with FFmpeg (H.264 or E-RTMP HEVC)
 
 ```bash
+# H.264 / AVC
 ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440 \
   -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -g 30 \
   -c:a aac -b:a 64k -f flv rtmp://127.0.0.1:19350/live/livestream
+
+# H.265 / HEVC via Enhanced RTMP (FourCC hvc1)
+ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=frequency=440 \
+  -c:v libx265 -preset ultrafast -tune zerolatency -pix_fmt yuv420p \
+  -x265-params "keyint=30:min-keyint=30:bframes=0" \
+  -c:a aac -b:a 64k -f flv rtmp://127.0.0.1:19350/live/hevc
 ```
 
 ### Play via RTMP, HTTP-FLV, or HLS
 
 ```bash
 # RTMP
-ffplay -fflags nobuffer -flags low_delay rtmp://127.0.0.1:19350/live/livestream
+ffplay -flags low_delay rtmp://127.0.0.1:19350/live/hevc
 
 # HTTP-FLV
-ffplay -fflags nobuffer -flags low_delay http://127.0.0.1:18080/live/livestream.flv
+ffplay -flags low_delay http://127.0.0.1:18080/live/hevc.flv
 
 # HLS
-ffplay http://127.0.0.1:18080/live/livestream.m3u8
+ffplay http://127.0.0.1:18080/live/hevc.m3u8
 ```
 
 ### Configure WebHooks

@@ -87,19 +87,20 @@
         args     (drop 3 vals)]
     (case cmd-name
       "connect"
-      (let [app        (get cmd-obj "app" "live")
-            tc-url     (get cmd-obj "tcUrl")
-            obj-enc    (get cmd-obj "objectEncoding" 0)
-            chunk-size (long (get config :chunk-size 4096))
-            win-ack    (long (get config :window-ack-size 2500000))
-            peer-bw    (long (get config :peer-bandwidth 2500000))]
-        (swap! session-atom assoc :app app :tc-url tc-url)
+      (let [app          (get cmd-obj "app" "live")
+            tc-url       (get cmd-obj "tcUrl")
+            obj-enc      (get cmd-obj "objectEncoding" 0)
+            fourcc-list  (get cmd-obj "fourCcList")
+            chunk-size   (long (get config :chunk-size 4096))
+            win-ack      (long (get config :window-ack-size 2500000))
+            peer-bw      (long (get config :peer-bandwidth 2500000))]
+        (swap! session-atom assoc :app app :tc-url tc-url :fourcc-list fourcc-list)
         (hub/update-client! hub client-id {:app app :tc-url tc-url :type "connected"})
         (write-locked! write-lock out writer-state (proto/window-ack-size-msg win-ack))
         (write-locked! write-lock out writer-state (proto/set-peer-bandwidth-msg peer-bw 2))
         (write-locked! write-lock out writer-state (proto/set-chunk-size-msg chunk-size))
         (chunk/set-chunk-size! writer-state chunk-size)
-        (write-locked! write-lock out writer-state (proto/connect-result-msg tx-id obj-enc)))
+        (write-locked! write-lock out writer-state (proto/connect-result-msg tx-id obj-enc fourcc-list)))
 
       ("releaseStream" "FCPublish" "FCUnpublish" "_checkbw")
       (when (and (number? tx-id) (pos? (double tx-id)))

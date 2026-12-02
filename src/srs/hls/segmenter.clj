@@ -1,5 +1,6 @@
 (ns srs.hls.segmenter
-  "In-memory HLS live segmenter: produces MPEG-TS (.ts) segments and .m3u8 playlists."
+  "In-memory HLS live segmenter: produces MPEG-TS (.ts) segments and .m3u8 playlists.
+   Supports both H.264/AVC and H.265/HEVC (E-RTMP hvc1 & legacy codec-id 12) + AAC."
   (:require [srs.core.gop-cache :as gop]
             [srs.hls.ts-muxer :as ts]
             [srs.rtmp.protocol :as proto])
@@ -15,7 +16,9 @@
          :stream-name  stream-name
          :fragment-ms  (long hls-fragment-ms)
          :window-size  (long hls-window-size)
+         :video-codec  nil
          :avc-cfg      nil
+         :hevc-cfg     nil
          :aac-cfg      nil
          :cc           {:pat 0 :pmt 0 :video 0 :audio 0}
          :current-baos nil
@@ -26,11 +29,14 @@
 
 (defn- start-new-segment-baos
   [state ^long ts-ms]
-  (let [baos       (ByteArrayOutputStream. 262144)
-        pat-cc     (long (get-in state [:cc :pat] 0))
-        pmt-cc     (long (get-in state [:cc :pmt] 0))
-        ^bytes pat (ts/build-pat-packet pat-cc)
-        ^bytes pmt (ts/build-pmt-packet pmt-cc)]
+  (let [baos        (ByteArrayOutputStream. 262144)
+        pat-cc      (long (get-in state [:cc :pat] 0))
+        pmt-cc      (long (get-in state [:cc :pmt] 0))
+        vtype       (if (= :hevc (:video-codec state))
+                      ts/stream-type-hevc
+                      ts/stream-type-avc)
+        ^bytes pat  (ts/build-pat-packet pat-cc)
+        ^bytes pmt  (ts/build-pmt-packet pmt-cc vtype)]
     (.write baos pat)
     (.write baos pmt)
     (-> state
@@ -62,46 +68,59 @@
            :seg-start-ts nil)))
 
 (defn ingest-packet!
-  "Feed an RTMP media packet into the HLS segmenter."
+  "Feed an RTMP media packet (AVC or HEVC + AAC) into the HLS segmenter."
   [seg-atom {:keys [message-type-id timestamp ^bytes payload] :as pkt}]
   (when (and seg-atom (:enabled? @seg-atom) payload)
     (locking seg-atom
-      (let [st @seg-atom
+      (let [st    @seg-atom
             ts-ms (long (or timestamp 0))]
         (cond
           (gop/video-seq-header? pkt)
-          (when-let [cfg (ts/parse-avc-config payload)]
-            (reset! seg-atom (assoc st :avc-cfg cfg)))
+          (let [codec (gop/video-codec pkt)]
+            (case codec
+              :hevc (when-let [cfg (ts/parse-hevc-config payload)]
+                      (reset! seg-atom (assoc st :video-codec :hevc :hevc-cfg cfg)))
+              :avc  (when-let [cfg (ts/parse-avc-config payload)]
+                      (reset! seg-atom (assoc st :video-codec :avc :avc-cfg cfg)))
+              nil))
 
           (gop/audio-seq-header? pkt)
           (when-let [cfg (ts/parse-aac-config payload)]
             (reset! seg-atom (assoc st :aac-cfg cfg)))
 
           (= message-type-id proto/msg-video)
-          (let [kf?  (gop/video-keyframe? pkt)
-                st1  (cond
-                       (and kf? (some? (:current-baos st))
-                            (>= (- ts-ms ^long (:seg-start-ts st)) ^long (:fragment-ms st)))
-                       (-> st
-                           (finalize-current-segment ts-ms)
-                           (start-new-segment-baos ts-ms))
+          (let [codec (or (gop/video-codec pkt) (:video-codec st))]
+            (when (or (= codec :avc) (= codec :hevc))
+              (let [kf? (gop/video-keyframe? pkt)
+                    st0 (assoc st :video-codec codec)
+                    st1 (cond
+                          (and kf? (some? (:current-baos st0))
+                               (>= (- ts-ms ^long (:seg-start-ts st0)) ^long (:fragment-ms st0)))
+                          (-> st0
+                              (finalize-current-segment ts-ms)
+                              (start-new-segment-baos ts-ms))
 
-                       (and kf? (nil? (:current-baos st)))
-                       (start-new-segment-baos st ts-ms)
+                          (and kf? (nil? (:current-baos st0)))
+                          (start-new-segment-baos st0 ts-ms)
 
-                       :else st)]
-            (when-let [^ByteArrayOutputStream baos (:current-baos st1)]
-              (when-let [es (ts/avc-rtmp->annex-b payload (:avc-cfg st1) kf?)]
-                (let [cts    (ts/read-avc-cts payload)
-                      dts90  (* ts-ms 90)
-                      pts90  (* (+ ts-ms cts) 90)
-                      pes    (ts/build-pes 0xE0 es pts90 dts90 true)
-                      vcc    (long (get-in st1 [:cc :video] 0))
-                      new-cc (ts/packetize-pes! baos ts/pid-video vcc pes kf? dts90)]
-                  (reset! seg-atom
-                          (-> st1
-                              (assoc :last-ts ts-ms)
-                              (assoc-in [:cc :video] new-cc)))))))
+                          :else st0)]
+                (when-let [^ByteArrayOutputStream baos (:current-baos st1)]
+                  (let [es  (if (= codec :hevc)
+                              (ts/hevc-rtmp->annex-b payload (:hevc-cfg st1) kf?)
+                              (ts/avc-rtmp->annex-b payload (:avc-cfg st1) kf?))
+                        cts (if (= codec :hevc)
+                              (ts/read-hevc-cts payload)
+                              (ts/read-avc-cts payload))]
+                    (when es
+                      (let [dts90  (* ts-ms 90)
+                            pts90  (* (+ ts-ms cts) 90)
+                            pes    (ts/build-pes 0xE0 es pts90 dts90 true)
+                            vcc    (long (get-in st1 [:cc :video] 0))
+                            new-cc (ts/packetize-pes! baos ts/pid-video vcc pes kf? dts90)]
+                        (reset! seg-atom
+                                (-> st1
+                                    (assoc :last-ts ts-ms)
+                                    (assoc-in [:cc :video] new-cc))))))))))
 
           (= message-type-id proto/msg-audio)
           (when (and (some? (:current-baos st)) (some? (:aac-cfg st)))
@@ -149,12 +168,14 @@
   "Return a lightweight inspection map for nREPL / HTTP API."
   [seg-atom]
   (when seg-atom
-    (let [{:keys [enabled? stream-name fragment-ms window-size next-seq segments avc-cfg aac-cfg]} @seg-atom]
+    (let [{:keys [enabled? stream-name fragment-ms window-size next-seq segments video-codec avc-cfg hevc-cfg aac-cfg]} @seg-atom]
       {:enabled?       enabled?
        :stream-name    stream-name
+       :video-codec    video-codec
        :fragment-ms    fragment-ms
        :window-size    window-size
        :has-avc-cfg?   (some? avc-cfg)
+       :has-hevc-cfg?  (some? hevc-cfg)
        :has-aac-cfg?   (some? aac-cfg)
        :next-seq       next-seq
        :segment-count  (count segments)
@@ -165,7 +186,9 @@
   (when seg-atom
     (locking seg-atom
       (swap! seg-atom assoc
+             :video-codec nil
              :avc-cfg nil
+             :hevc-cfg nil
              :aac-cfg nil
              :current-baos nil
              :seg-start-ts nil

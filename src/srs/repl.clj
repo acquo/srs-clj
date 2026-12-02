@@ -50,6 +50,7 @@
       (let [c @(:gop-cache s)]
         {:stream-key         stream-key
          :enabled?           (:enabled? c)
+         :video-codec        (:video-codec c)
          :has-metadata?      (some? (:metadata c))
          :has-video-seq-hdr? (some? (:video-seq-hdr c))
          :has-audio-seq-hdr? (some? (:audio-seq-hdr c))

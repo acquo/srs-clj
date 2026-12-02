@@ -30,3 +30,25 @@
       (is (= [meta-pkt avc-seq aac-seq kf-1 pf-1 aud-1] (gop/replay-packets c1)))
       ;; After second keyframe: GOP resets to [kf-2], headers preserved
       (is (= [meta-pkt avc-seq aac-seq kf-2] (gop/replay-packets c2))))))
+
+(deftest ertmp-hevc-gop-cache-test
+  (testing "Enhanced RTMP (IsExHeader + FourCC 'hvc1') SequenceStart, CodedFrames, and CodedFramesX"
+    (let [;; Byte 0: 0x90 = IsExHeader(1) | FrameType=1(KeyFrame) | PacketType=0(SequenceStart)
+          ;; Bytes 1..4: 'h' 'v' 'c' '1'
+          hevc-seq (pkt proto/msg-video 0 [0x90 0x68 0x76 0x63 0x31 0x01 0x02])
+          ;; 0x93 = IsExHeader(1) | FrameType=1(KeyFrame) | PacketType=3(CodedFramesX)
+          hevc-kf  (pkt proto/msg-video 100 [0x93 0x68 0x76 0x63 0x31 0xAA 0xBB])
+          ;; 0xA1 = IsExHeader(1) | FrameType=2(InterFrame) | PacketType=1(CodedFrames)
+          hevc-pf  (pkt proto/msg-video 133 [0xA1 0x68 0x76 0x63 0x31 0x00 0x00 0x00 0xCC])
+          cache    (reduce gop/update-cache
+                           (gop/create-cache {:gop-cache? true :max-gop-frames 100})
+                           [hevc-seq hevc-kf hevc-pf])]
+      (is (gop/ex-video-header? hevc-seq))
+      (is (= "hvc1" (gop/video-fourcc hevc-seq)))
+      (is (= :hevc (gop/video-codec hevc-seq)))
+      (is (gop/video-seq-header? hevc-seq))
+      (is (not (gop/video-keyframe? hevc-seq)))
+      (is (gop/video-keyframe? hevc-kf))
+      (is (not (gop/video-keyframe? hevc-pf)))
+      (is (= :hevc (:video-codec cache)))
+      (is (= [hevc-seq hevc-kf hevc-pf] (gop/replay-packets cache))))))

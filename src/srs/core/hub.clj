@@ -127,18 +127,19 @@
   [hub stream-key {:keys [^bytes payload] :as packet}]
   (when-let [stream (get @(:streams hub) stream-key)]
     (let [plen (if payload (alength payload) 0)]
-      (swap! (:gop-cache stream) gop/update-cache packet)
+      (locking stream
+        (swap! (:gop-cache stream) gop/update-cache packet)
+        (doseq [[_ {:keys [^LinkedBlockingQueue queue]}] @(:players stream)]
+          (when-not (.offer queue packet)
+            ;; Queue full: drop oldest frame and offer newest to keep latency low
+            (.poll queue)
+            (.offer queue packet))))
       (hls/ingest-packet! (:hls stream) packet)
       (swap! (:stats stream)
              (fn [st]
                (-> st
                    (update :frames-in inc)
-                   (update :bytes-in + plen))))
-      (doseq [[_ {:keys [^LinkedBlockingQueue queue]}] @(:players stream)]
-        (when-not (.offer queue packet)
-          ;; Queue full: drop oldest frame and offer newest to keep latency low
-          (.poll queue)
-          (.offer queue packet))))))
+                   (update :bytes-in + plen)))))))
 
 (defn get-stream-hls
   "Return the HLS segmenter atom for stream-key, or nil if stream does not exist."
@@ -148,17 +149,18 @@
 
 (defn subscribe!
   "Subscribe a player to a stream. Returns {:stream stream :queue LinkedBlockingQueue}.
-   Immediately enqueues cached metadata, sequence headers, and latest GOP frames."
+   Atomically snapshots GOP cache replay and registers the player so no frame is lost in between."
   [hub stream-info client-id]
   (let [stream (get-or-create-stream! hub stream-info)
         qsize  (int (get-in hub [:config :player-queue-size] 512))
-        queue  (LinkedBlockingQueue. qsize)
-        replay (gop/replay-packets @(:gop-cache stream))]
-    (doseq [pkt replay]
-      (.offer queue pkt))
-    (swap! (:players stream) assoc client-id {:client-id  client-id
-                                              :queue      queue
-                                              :started-at (System/currentTimeMillis)})
+        queue  (LinkedBlockingQueue. qsize)]
+    (locking stream
+      (let [replay (gop/replay-packets @(:gop-cache stream))]
+        (doseq [pkt replay]
+          (.offer queue pkt))
+        (swap! (:players stream) assoc client-id {:client-id  client-id
+                                                  :queue      queue
+                                                  :started-at (System/currentTimeMillis)})))
     (update-client! hub client-id {:type   "rtmp-play"
                                    :app    (:app stream-info)
                                    :stream (:name stream-info)})
@@ -177,16 +179,18 @@
   (mapv (fn [[_ s]]
           (let [pub   @(:publisher s)
                 stats @(:stats s)
-                pl    @(:players s)]
-            {:id        (:id s)
-             :name      (:name s)
-             :app       (:app s)
-             :url       (:id s)
-             :clients   (+ (if pub 1 0) (count pl))
-             :publish   {:active (boolean pub)
-                         :cid    (:client-id pub)}
-             :frames_in (:frames-in stats)
-             :recv_bytes (:bytes-in stats)}))
+                pl    @(:players s)
+                gc    @(:gop-cache s)]
+            {:id          (:id s)
+             :name        (:name s)
+             :app         (:app s)
+             :url         (:id s)
+             :video_codec (when-let [vc (:video-codec gc)] (name vc))
+             :clients     (+ (if pub 1 0) (count pl))
+             :publish     {:active (boolean pub)
+                           :cid    (:client-id pub)}
+             :frames_in   (:frames-in stats)
+             :recv_bytes  (:bytes-in stats)}))
         @(:streams hub)))
 
 (defn snapshot-clients
