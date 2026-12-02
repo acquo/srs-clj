@@ -10,6 +10,7 @@ A clean-room Clojure rewrite of [ossrs/srs](https://github.com/ossrs/srs) (Simpl
 - **SRS-Compatible HTTP WebHooks** — `on_publish`, `on_unpublish`, `on_play`, `on_stop` JSON callbacks (`{"code": 0}` allow gate for publish/play, async notifications for unpublish/stop).
 - **SRS-Compatible HTTP Status API** — `/api/v1/versions`, `/api/v1/summaries`, `/api/v1/streams`, `/api/v1/clients`.
 - **Embedded nREPL** — Live runtime inspection and operations (`srs.repl/status`, `streams`, `clients`, `gop-info`, `hls-info`, `hooks`, `set-hooks!`, `drop-publisher!`).
+- **ClojureScript Web Console** — Built-in Reagent dashboard (`shadow-cljs` + `mpegts.js` + `hls.js`) served directly from the HTTP API port (`GET /`), featuring live stream/client tables and one-click HTTP-FLV / HLS browser playback.
 
 ## Architecture
 
@@ -103,6 +104,14 @@ Connect to the nREPL port (auto-written to `.nrepl-port`):
 (srs.repl/hls-info "/live/livestream")
 (srs.repl/hooks)
 (srs.repl/set-hooks! {:on-publish "http://127.0.0.1:9000/hook"})
+```
+
+### Build & open the ClojureScript Web Console
+
+```bash
+npm install
+npm run build
+# Start srs-clj and open http://127.0.0.1:19850/ in your browser
 ```
 
 ### Run tests

@@ -25,7 +25,7 @@
    :gop-cache?        true
    :max-gop-frames    300
    :player-queue-size 512
-   :version           "0.4.0-clj"})
+   :version           "0.5.0-clj"})
 
 (defn parse-args
   "Parse CLI flags for ports, HLS, WebHooks, and nREPL."

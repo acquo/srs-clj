@@ -9,25 +9,29 @@
   (:gen-class))
 
 (defn start-system!
-  "Start the complete srs-clj system (Hub + RTMP + HTTP-FLV + HTTP API + optional nREPL)."
+  "Start the complete srs-clj system (Hub + RTMP + HTTP-FLV/HLS + HTTP API/Web Console + optional nREPL)."
   [cfg]
-  (let [h     (hub/create-hub cfg)
-        rtmp  (rtmp-server/start-server! h cfg)
-        flv   (http-flv/start-flv-server! h cfg)
-        api   (http-api/start-api! h cfg)
-        nrepl (when (:nrepl-enabled? cfg)
-                (srs-repl/start-nrepl! cfg))
-        sys   {:config cfg
-               :hub    h
-               :rtmp   rtmp
-               :flv    flv
-               :api    api
-               :nrepl  nrepl
-               :stop!  (fn []
-                         (when nrepl ((:stop! nrepl)))
-                         ((:stop! flv))
-                         ((:stop! rtmp))
-                         ((:stop! api)))}]
+  (let [h          (hub/create-hub cfg)
+        ports-atom (atom {})
+        rtmp       (rtmp-server/start-server! h cfg)
+        flv        (http-flv/start-flv-server! h cfg)
+        nrepl      (when (:nrepl-enabled? cfg)
+                     (srs-repl/start-nrepl! cfg))
+        _          (reset! ports-atom {:rtmp     (:port rtmp)
+                                       :http-flv (:port flv)
+                                       :nrepl    (:port nrepl)})
+        api        (http-api/start-api! h cfg ports-atom)
+        sys        {:config cfg
+                    :hub    h
+                    :rtmp   rtmp
+                    :flv    flv
+                    :api    api
+                    :nrepl  nrepl
+                    :stop!  (fn []
+                              (when nrepl ((:stop! nrepl)))
+                              ((:stop! flv))
+                              ((:stop! rtmp))
+                              ((:stop! api)))}]
     (srs-repl/set-system! sys)
     sys))
 
@@ -37,6 +41,7 @@
                 (assoc :write-nrepl-port-file? true))
         sys (start-system! cfg)]
     (println (str "srs-clj " (:version cfg) " started"))
+    (println (str "  Web Console : http://127.0.0.1:" (:port (:api sys)) "/"))
     (println (str "  RTMP listen : rtmp://" (:rtmp-host cfg) ":" (:port (:rtmp sys)) "/live/<stream>"))
     (println (str "  HTTP-FLV    : http://" (:http-flv-host cfg) ":" (:port (:flv sys)) "/live/<stream>.flv"))
     (println (str "  HLS         : http://" (:http-flv-host cfg) ":" (:port (:flv sys)) "/live/<stream>.m3u8"))
