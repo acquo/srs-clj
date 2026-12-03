@@ -2,7 +2,8 @@
   "Production decoupled asynchronous RTMP sender with Whole-GOP Drop & live congestion telemetry.
    Decouples the encoder thread from blocking TCP socket writes, guarantees 0 orphaned P-frames
    on congestion, and triggers on-need-keyframe! callbacks so recovery is instantaneous."
-  (:require [srs.publisher.gop-dropper :as dropper]
+  (:require [srs.moq.client :as moq-client]
+            [srs.publisher.gop-dropper :as dropper]
             [srs.rtmp.client :as rtmp]
             [srs.srt.client :as srt-client]))
 
@@ -48,8 +49,9 @@
                                  nil))))]
                  (when pkt
                    (let [t0   (System/nanoTime)
-                         n    (long (if (= :srt (:protocol rtmp-client))
-                                      (srt-client/send-tag! rtmp-client pkt)
+                         n    (long (case (:protocol rtmp-client)
+                                      :srt (srt-client/send-tag! rtmp-client pkt)
+                                      :moq (moq-client/send-tag! rtmp-client pkt)
                                       (rtmp/send-tag! rtmp-client pkt)))
                          dur  (quot (- (System/nanoTime) t0) 1000000)
                          now  (System/currentTimeMillis)]

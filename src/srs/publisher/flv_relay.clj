@@ -4,7 +4,9 @@
    and publishes them in real time to an RTMP server."
   (:require [clojure.string :as str]
             [srs.flv.demuxer :as demux]
-            [srs.rtmp.client :as rtmp])
+            [srs.moq.client :as moq-client]
+            [srs.rtmp.client :as rtmp]
+            [srs.srt.client :as srt-client])
   (:import [java.io BufferedInputStream DataInputStream FileInputStream]))
 
 (set! *warn-on-reflection* true)
@@ -32,11 +34,18 @@
    Options: {:loop? false :max-frames nil :running? (atom true)}."
   [^String source ^String rtmp-url {:keys [loop? max-frames running?]
                                     :or   {loop? false running? (atom true)}}]
-  (let [client   (rtmp/connect-publish! rtmp-url)
+  (let [client   (cond
+                   (str/starts-with? rtmp-url "moq://") (moq-client/connect-publish! rtmp-url)
+                   (str/starts-with? rtmp-url "srt://") (srt-client/connect-publish! rtmp-url)
+                   :else                                (rtmp/connect-publish! rtmp-url))
+        send-fn  (case (:protocol client)
+                   :moq moq-client/send-tag!
+                   :srt srt-client/send-tag!
+                   rtmp/send-tag!)
         is-http? (or (str/starts-with? source "http://")
                      (str/starts-with? source "https://"))
         start-ns (System/nanoTime)]
-    (println (str "RTMP FLV Relay connected -> " rtmp-url))
+    (println (str "FLV Relay connected -> " rtmp-url))
     (println (str "  Source: " source (when (and loop? (not is-http?)) " (looping)")))
     (try
       (let [result
@@ -70,7 +79,7 @@
                                           (when (and (> wait-ms 2) (< wait-ms 5000))
                                             (Thread/sleep wait-ms))))
                                       (let [out-ts (if (= mtype 18) 0 (+ (long ts-offset) raw-ts))]
-                                        (rtmp/send-tag! client (assoc tag :timestamp out-ts)))
+                                        (send-fn client (assoc tag :timestamp out-ts)))
                                       (recur (inc cnt) (max last-ts raw-ts)))
                                     (recur cnt last-ts)))
                                 {:tags cnt :last-ts last-ts}))))

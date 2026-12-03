@@ -78,6 +78,7 @@
                      :http-flv-port 0
                      :srt-port 0
                      :rtc-port 0
+                     :moq-port 0
                      :nrepl-enabled? true
                      :nrepl-host "127.0.0.1"
                      :nrepl-port 0

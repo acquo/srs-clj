@@ -6,6 +6,7 @@
      2. Local .flv file or live HTTP(S)-FLV -> RTMP relay (zero re-encoding):
         clojure -M:publish --source sample.flv --loop --url rtmp://127.0.0.1:19350/live/vod"
   (:require [clojure.string :as str]
+            [srs.moq.client :as moq-client]
             [srs.player.mf-decoder :as mf]
             [srs.publisher.dbr :as dbr]
             [srs.publisher.flv-relay :as flv-relay]
@@ -71,7 +72,8 @@
         frame-ms  (quot 1000 (max 1 fps-l))
         nrepl-srv (pub-repl/start-nrepl! nrepl-port)
         is-srt?   (str/starts-with? (str url) "srt://")
-        t-proxy   (when (and (not is-srt?) throttle-kbps (pos? (long throttle-kbps)))
+        is-moq?   (str/starts-with? (str url) "moq://")
+        t-proxy   (when (and (not is-srt?) (not is-moq?) throttle-kbps (pos? (long throttle-kbps)))
                     (let [u (rtmp/parse-rtmp-url url)
                           p (throttle-proxy/start-proxy! 0 (:host u) (:port u) (* (long throttle-kbps) 1000))]
                       (println (format "[THROTTLE] Built-in TCP weak-network proxy active (initial=%d kbps; tune via nREPL (srs.publisher.repl/throttle! bps))"
@@ -81,9 +83,10 @@
                     (let [u (rtmp/parse-rtmp-url url)]
                       (str "rtmp://127.0.0.1:" (:port t-proxy) "/" (:app u) "/" (:stream-key u)))
                     url)
-        client    (if is-srt?
-                    (srt-client/connect-publish! conn-url)
-                    (rtmp/connect-publish! conn-url))]
+        client    (cond
+                    is-srt? (srt-client/connect-publish! conn-url)
+                    is-moq? (moq-client/connect-publish! conn-url)
+                    :else   (rtmp/connect-publish! conn-url))]
     (with-open [arena (Arena/ofShared)]
       (let [mf-ctx   (mf/init-mf! arena)
             capturer (screen/create-screen-capturer! arena w-l h-l)
@@ -114,7 +117,7 @@
                       " (" (quot min-br-l 1000) "~" (quot br-l 1000) " kbps"
                       (when dbr? ", DBR=LogDescend+LadderAscend+WholeGOP+ForceIDR")
                       ", MediaFoundation H.264, Zero-FFmpeg)"))
-        (when-not is-srt?
+        (when (and (not is-srt?) (not is-moq?))
           (rtmp/send-metadata! client
                                {"width"         (double w-l)
                                 "height"        (double h-l)

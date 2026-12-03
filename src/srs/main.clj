@@ -5,6 +5,7 @@
             [srs.core.transcoder :as tx]
             [srs.http.api :as http-api]
             [srs.http.flv :as http-flv]
+            [srs.moq.server :as moq-server]
             [srs.repl :as srs-repl]
             [srs.rtc.server :as rtc-server]
             [srs.rtmp.server :as rtmp-server]
@@ -21,12 +22,14 @@
         flv        (http-flv/start-flv-server! h cfg)
         srt        (srt-server/start-srt-server! h cfg)
         rtc        (rtc-server/start-rtc-server! h cfg)
+        moq        (moq-server/start-moq-server! h cfg)
         nrepl      (when (:nrepl-enabled? cfg)
                      (srs-repl/start-nrepl! cfg))
         _          (reset! ports-atom {:rtmp     (:port rtmp)
                                        :http-flv (:port flv)
                                        :srt      (:port srt)
                                        :rtc      (:port rtc)
+                                       :moq      (:port moq)
                                        :nrepl    (:port nrepl)})
         api        (http-api/start-api! h cfg ports-atom rtc)
         sys        {:config cfg
@@ -35,11 +38,13 @@
                     :flv    flv
                     :srt    srt
                     :rtc    rtc
+                    :moq    moq
                     :api    api
                     :nrepl  nrepl
                     :stop!  (fn []
                               (tx/stop-all! (:transcoder h))
                               (when nrepl ((:stop! nrepl)))
+                              (when moq ((:stop! moq)))
                               (when rtc ((:stop! rtc)))
                               (when srt ((:stop! srt)))
                               ((:stop! flv))
@@ -60,6 +65,8 @@
       (println (str "  SRT listen  : srt://127.0.0.1:" (:port s) "?streamid=#!::r=live/<stream>,m=publish")))
     (when-let [r (:rtc sys)]
       (println (str "  WebRTC UDP  : udp://" (:candidate-ip r) ":" (:port r) " (WHEP: POST /rtc/v1/whep/?app=live&stream=<stream>)")))
+    (when-let [m (:moq sys)]
+      (println (str "  MoQ QUIC    : moq://127.0.0.1:" (:port m) "/live/<stream> (ALPN moq-00, 1 QUIC stream/GOP)")))
     (println (str "  HTTP-FLV    : http://" (:http-flv-host cfg) ":" (:port (:flv sys)) "/live/<stream>.flv"))
     (println (str "  HLS         : http://" (:http-flv-host cfg) ":" (:port (:flv sys)) "/live/<stream>.m3u8"))
     (println (str "  HTTP API    : http://" (:http-api-host cfg) ":" (:port (:api sys)) "/api/v1/streams"))

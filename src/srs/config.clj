@@ -11,6 +11,7 @@
    :srt-port          10080
    :rtc-port          8000
    :rtc-candidate-ip  "127.0.0.1"
+   :moq-port          4443
    :hls-enabled?       true
    :hls-fragment-ms    2000
    :hls-window-size    5
@@ -52,6 +53,8 @@
           "--rtc-port"          (recur (assoc cfg :rtc-port (parse-long (first more))) (rest more))
           "--rtc-ip"            (recur (assoc cfg :rtc-candidate-ip (first more)) (rest more))
           "--no-rtc"            (recur (assoc cfg :rtc-port -1) more)
+          "--moq-port"          (recur (assoc cfg :moq-port (parse-long (first more))) (rest more))
+          "--no-moq"            (recur (assoc cfg :moq-port -1) more)
           "--no-hls"            (recur (assoc cfg :hls-enabled? false) more)
           "--hls-fragment-ms"   (recur (assoc cfg :hls-fragment-ms (parse-long (first more))) (rest more))
           "--hls-window"        (recur (assoc cfg :hls-window-size (parse-long (first more))) (rest more))
