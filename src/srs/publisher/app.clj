@@ -5,7 +5,8 @@
         clojure -M:publish --source screen --url rtmp://127.0.0.1:19350/live/screen --width 1280 --height 720 --fps 30
      2. Local .flv file or live HTTP(S)-FLV -> RTMP relay (zero re-encoding):
         clojure -M:publish --source sample.flv --loop --url rtmp://127.0.0.1:19350/live/vod"
-  (:require [srs.player.mf-decoder :as mf]
+  (:require [clojure.string :as str]
+            [srs.player.mf-decoder :as mf]
             [srs.publisher.dbr :as dbr]
             [srs.publisher.flv-relay :as flv-relay]
             [srs.publisher.mf-encoder :as enc]
@@ -14,7 +15,8 @@
             [srs.publisher.sender :as sender]
             [srs.publisher.throttle-proxy :as throttle-proxy]
             [srs.rtmp.client :as rtmp]
-            [srs.rtmp.protocol :as proto])
+            [srs.rtmp.protocol :as proto]
+            [srs.srt.client :as srt-client])
   (:import [java.lang.foreign Arena])
   (:gen-class))
 
@@ -68,7 +70,8 @@
         strat     (if dbr? (or dbr-mode :hybrid) :off)
         frame-ms  (quot 1000 (max 1 fps-l))
         nrepl-srv (pub-repl/start-nrepl! nrepl-port)
-        t-proxy   (when (and throttle-kbps (pos? (long throttle-kbps)))
+        is-srt?   (str/starts-with? (str url) "srt://")
+        t-proxy   (when (and (not is-srt?) throttle-kbps (pos? (long throttle-kbps)))
                     (let [u (rtmp/parse-rtmp-url url)
                           p (throttle-proxy/start-proxy! 0 (:host u) (:port u) (* (long throttle-kbps) 1000))]
                       (println (format "[THROTTLE] Built-in TCP weak-network proxy active (initial=%d kbps; tune via nREPL (srs.publisher.repl/throttle! bps))"
@@ -78,7 +81,9 @@
                     (let [u (rtmp/parse-rtmp-url url)]
                       (str "rtmp://127.0.0.1:" (:port t-proxy) "/" (:app u) "/" (:stream-key u)))
                     url)
-        client    (rtmp/connect-publish! conn-url)]
+        client    (if is-srt?
+                    (srt-client/connect-publish! conn-url)
+                    (rtmp/connect-publish! conn-url))]
     (with-open [arena (Arena/ofShared)]
       (let [mf-ctx   (mf/init-mf! arena)
             capturer (screen/create-screen-capturer! arena w-l h-l)
@@ -109,13 +114,14 @@
                       " (" (quot min-br-l 1000) "~" (quot br-l 1000) " kbps"
                       (when dbr? ", DBR=LogDescend+LadderAscend+WholeGOP+ForceIDR")
                       ", MediaFoundation H.264, Zero-FFmpeg)"))
-        (rtmp/send-metadata! client
-                             {"width"         (double w-l)
-                              "height"        (double h-l)
-                              "framerate"     (double fps-l)
-                              "videodatarate" (double (quot br-l 1000))
-                              "videocodecid"  7.0
-                              "encoder"       "srs-clj MediaFoundation H.264"})
+        (when-not is-srt?
+          (rtmp/send-metadata! client
+                               {"width"         (double w-l)
+                                "height"        (double h-l)
+                                "framerate"     (double fps-l)
+                                "videodatarate" (double (quot br-l 1000))
+                                "videocodecid"  7.0
+                                "encoder"       "srs-clj MediaFoundation H.264"}))
         (try
           (let [encoded-total
                 (loop [idx 0 encoded 0]

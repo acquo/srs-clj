@@ -95,6 +95,8 @@
        :sent-frames    (:sent-frames tel)
        :dropped-gops   (:dropped-gops tel)
        :dropped-frames (:dropped-frames tel)
+       :srt-rtt-ms     (:srt-rtt-ms tel)
+       :srt-naks       (:srt-naks tel)
        :congested?     (:congested? tel)
        :recent-events  (history 5)})
     {:error :no-active-publisher}))

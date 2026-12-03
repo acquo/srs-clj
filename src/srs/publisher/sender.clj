@@ -3,7 +3,8 @@
    Decouples the encoder thread from blocking TCP socket writes, guarantees 0 orphaned P-frames
    on congestion, and triggers on-need-keyframe! callbacks so recovery is instantaneous."
   (:require [srs.publisher.gop-dropper :as dropper]
-            [srs.rtmp.client :as rtmp]))
+            [srs.rtmp.client :as rtmp]
+            [srs.srt.client :as srt-client]))
 
 (set! *warn-on-reflection* true)
 
@@ -47,7 +48,9 @@
                                  nil))))]
                  (when pkt
                    (let [t0   (System/nanoTime)
-                         n    (long (rtmp/send-tag! rtmp-client pkt))
+                         n    (long (if (= :srt (:protocol rtmp-client))
+                                      (srt-client/send-tag! rtmp-client pkt)
+                                      (rtmp/send-tag! rtmp-client pkt)))
                          dur  (quot (- (System/nanoTime) t0) 1000000)
                          now  (System/currentTimeMillis)]
                      (swap! stats-atom
@@ -70,6 +73,7 @@
                  (swap! stats-atom assoc :error (.getMessage e))
                  (reset! running? false))))))]
     {:lock                lock
+     :client              rtmp-client
      :q-atom              q-atom
      :stats-atom          stats-atom
      :running?            running?
@@ -96,7 +100,7 @@
 
 (defn telemetry
   "Return live congestion & throughput snapshot for DBR decisions and logging."
-  [{:keys [q-atom stats-atom congestion-queue-ms congestion-send-ms]}]
+  [{:keys [client q-atom stats-atom congestion-queue-ms congestion-send-ms]}]
   (let [q          @q-atom
         st         @stats-atom
         now        (System/currentTimeMillis)
@@ -107,20 +111,26 @@
         new-drops? (> (long (:dropped-gops q)) (long (:last-dropped-gops st)))
         _          (when new-drops?
                      (swap! stats-atom assoc :last-dropped-gops (:dropped-gops q)))
+        srt-tel    (when (= :srt (:protocol client))
+                     (srt-client/telemetry client))
         congested? (or new-drops?
+                       (:congested? srt-tel)
                        (>= q-age-ms (long congestion-queue-ms))
                        (>= (long (:last-send-ms st)) (long congestion-send-ms)))]
-    {:queue-frames   (count (:frames q))
-     :queue-bytes    (:total-bytes q)
-     :queue-age-ms   q-age-ms
-     :dropped-gops   (:dropped-gops q)
-     :dropped-frames (:dropped-frames q)
-     :sent-frames    (:sent-frames st)
-     :sent-bytes     (:sent-bytes st)
-     :last-send-ms   (:last-send-ms st)
-     :tx-kbps        (:tx-kbps st)
-     :congested?     congested?
-     :error          (:error st)}))
+    (cond-> {:queue-frames   (count (:frames q))
+             :queue-bytes    (:total-bytes q)
+             :queue-age-ms   q-age-ms
+             :dropped-gops   (:dropped-gops q)
+             :dropped-frames (:dropped-frames q)
+             :sent-frames    (:sent-frames st)
+             :sent-bytes     (:sent-bytes st)
+             :last-send-ms   (:last-send-ms st)
+             :tx-kbps        (:tx-kbps st)
+             :congested?     congested?
+             :error          (:error st)}
+      srt-tel (assoc :srt-rtt-ms (:rtt-ms srt-tel)
+                     :srt-naks   (:nak-count srt-tel)
+                     :srt-rexmit (:retransmits srt-tel)))))
 
 (defn stop!
   "Drain remaining packets briefly and shut down the async sender thread cleanly."

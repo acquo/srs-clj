@@ -6,7 +6,8 @@
             [srs.http.api :as http-api]
             [srs.http.flv :as http-flv]
             [srs.repl :as srs-repl]
-            [srs.rtmp.server :as rtmp-server])
+            [srs.rtmp.server :as rtmp-server]
+            [srs.srt.server :as srt-server])
   (:gen-class))
 
 (defn start-system!
@@ -17,21 +18,25 @@
         rtmp       (rtmp-server/start-server! h cfg)
         _          (reset! (:rtmp-port h) (:port rtmp))
         flv        (http-flv/start-flv-server! h cfg)
+        srt        (srt-server/start-srt-server! h cfg)
         nrepl      (when (:nrepl-enabled? cfg)
                      (srs-repl/start-nrepl! cfg))
         _          (reset! ports-atom {:rtmp     (:port rtmp)
                                        :http-flv (:port flv)
+                                       :srt      (:port srt)
                                        :nrepl    (:port nrepl)})
         api        (http-api/start-api! h cfg ports-atom)
         sys        {:config cfg
                     :hub    h
                     :rtmp   rtmp
                     :flv    flv
+                    :srt    srt
                     :api    api
                     :nrepl  nrepl
                     :stop!  (fn []
                               (tx/stop-all! (:transcoder h))
                               (when nrepl ((:stop! nrepl)))
+                              (when srt ((:stop! srt)))
                               ((:stop! flv))
                               ((:stop! rtmp))
                               ((:stop! api)))}]
@@ -46,6 +51,8 @@
     (println (str "srs-clj " (:version cfg) " started"))
     (println (str "  Web Console : http://127.0.0.1:" (:port (:api sys)) "/"))
     (println (str "  RTMP listen : rtmp://" (:rtmp-host cfg) ":" (:port (:rtmp sys)) "/live/<stream>"))
+    (when-let [s (:srt sys)]
+      (println (str "  SRT listen  : srt://127.0.0.1:" (:port s) "?streamid=#!::r=live/<stream>,m=publish")))
     (println (str "  HTTP-FLV    : http://" (:http-flv-host cfg) ":" (:port (:flv sys)) "/live/<stream>.flv"))
     (println (str "  HLS         : http://" (:http-flv-host cfg) ":" (:port (:flv sys)) "/live/<stream>.m3u8"))
     (println (str "  HTTP API    : http://" (:http-api-host cfg) ":" (:port (:api sys)) "/api/v1/streams"))
