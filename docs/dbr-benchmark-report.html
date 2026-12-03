@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>srs-clj Dynamic Bitrate &amp; Whole-GOP Drop 實測報告</title>
+<style>
+  :root {
+    --bg: #0b1020; --panel: #131a2e; --panel2: #18223a; --border: #253352;
+    --text: #e6edf7; --muted: #8ea0bf; --green: #22c55e; --cyan: #38bdf8;
+    --red: #f43f5e; --amber: #f59e0b; --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 28px 24px 60px; background: var(--bg); color: var(--text);
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; line-height: 1.5;
+  }
+  .wrap { max-width: 1220px; margin: 0 auto; }
+  header {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end;
+    gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 18px; margin-bottom: 24px;
+  }
+  h1 { margin: 0; font-size: 26px; letter-spacing: -0.3px; }
+  .sub { color: var(--muted); font-size: 13.5px; margin-top: 6px; }
+  .badge {
+    display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: rgba(34,197,94,0.14); color: var(--green); border: 1px solid rgba(34,197,94,0.35);
+  }
+  .kpis {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 14px; margin-bottom: 24px;
+  }
+  .kpi {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px;
+  }
+  .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.5px; }
+  .kpi-val { font-size: 28px; font-weight: 700; margin: 6px 0 4px; }
+  .kpi-sub { font-size: 12.5px; color: var(--muted); }
+  .c-green { color: var(--green); }
+  .c-cyan { color: var(--cyan); }
+  .c-red { color: var(--red); }
+  .c-amber { color: var(--amber); }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 20px 22px; margin-bottom: 22px;
+  }
+  .card-hdr { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+  .card h2 { margin: 0; font-size: 17px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12.5px; color: var(--muted); }
+  .leg-item { display: inline-flex; align-items: center; gap: 6px; }
+  .dot { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+  .chart-box { position: relative; width: 100%; height: 340px; }
+  canvas { width: 100%; height: 100%; display: block; border-radius: 8px; background: #0e1527; }
+  .tooltip {
+    position: absolute; pointer-events: none; display: none; z-index: 10;
+    background: rgba(11,16,32,0.95); border: 1px solid var(--border); border-radius: 8px;
+    padding: 9px 12px; font-size: 12px; color: var(--text); box-shadow: 0 8px 24px rgba(0,0,0,0.5);
+    min-width: 190px;
+  }
+  .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 20px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+  th, td { padding: 9px 11px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; background: var(--panel2); }
+  tr:hover td { background: rgba(255,255,255,0.02); }
+  .pill { padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; }
+  .p-desc { background: rgba(244,63,94,0.16); color: #fb7185; }
+  .p-asc  { background: rgba(34,197,94,0.16); color: #4ade80; }
+  .p-gop  { background: rgba(245,158,11,0.18); color: #fbbf24; }
+  .events-wrap { max-height: 280px; overflow-y: auto; }
+  footer { color: var(--muted); font-size: 12px; text-align: center; margin-top: 28px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>srs-clj Dynamic Bitrate &amp; Whole-GOP Drop 實測報告</h1>
+      <div class="sub">真實 Windows Media Foundation H.264 編碼器 + 真實 TCP Token-Bucket 限速代理 + srs-clj 串流伺服器 + FFmpeg H.264 解碼器驗證</div>
+    </div>
+    <span class="badge">Zero-FFmpeg Publisher &bull; 0 H.264 Decode Errors</span>
+  </header>
+
+  <div class="kpis" id="kpis"></div>
+
+  <div class="card">
+    <div class="card-hdr">
+      <h2>1. 真實 TCP 限速下碼率自適應曲線（Logarithmic Descend + Ladder Ascend）</h2>
+      <div class="legend">
+        <span class="leg-item"><span class="dot" style="background:#64748b"></span>TCP 頻寬上限 (kbps)</span>
+        <span class="leg-item"><span class="dot" style="background:#22c55e"></span>DBR 目標碼率 (ICodecAPI)</span>
+        <span class="leg-item"><span class="dot" style="background:#38bdf8"></span>實測傳送速率 (tx kbps)</span>
+        <span class="leg-item"><span class="dot" style="background:#f59e0b"></span>Whole-GOP Drop + Force-IDR</span>
+      </div>
+    </div>
+    <div class="chart-box">
+      <canvas id="bitrateChart"></canvas>
+      <div class="tooltip" id="bitrateTip"></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-hdr">
+      <h2>2. 真實網路擁塞下的佇列延遲對比（Bufferbloat：Production vs Fixed+Naive）</h2>
+      <div class="legend">
+        <span class="leg-item"><span class="dot" style="background:#22c55e"></span>Production (LogDescend + Ladder + Whole-GOP)</span>
+        <span class="leg-item"><span class="dot" style="background:#f43f5e"></span>Baseline (Fixed 2000k + Naive Drop)</span>
+      </div>
+    </div>
+    <div class="chart-box">
+      <canvas id="latencyChart"></canvas>
+      <div class="tooltip" id="latencyTip"></div>
+    </div>
+  </div>
+
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-hdr">
+        <h2>3. 60 秒四組演算法對照：破圖幀數（越低越好）</h2>
+      </div>
+      <div class="chart-box" style="height:260px">
+        <canvas id="corruptChart"></canvas>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-hdr">
+        <h2>4. 60 秒四組演算法對照：平均延遲 ms（越低越好）</h2>
+      </div>
+      <div class="chart-box" style="height:260px">
+        <canvas id="simLatChart"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-hdr"><h2>5. 完整對照數據表（真實 TCP A/B 實測 + 60 秒四組模擬）</h2></div>
+    <table id="summaryTable"></table>
+  </div>
+
+  <div class="card">
+    <div class="card-hdr"><h2>6. Production 實測事件時間軸（DBR 調速與 Whole-GOP Force-IDR 紀錄）</h2></div>
+    <div class="events-wrap">
+      <table id="eventsTable"></table>
+    </div>
+  </div>
+
+  <footer>Generated from live srs-clj benchmark telemetry &bull; 100% self-contained HTML (zero external CDN)</footer>
+</div>
+
+<script>
+const DATA = {"generated_at":"2026-12-03T10:02:00.576948300Z","live_prod":{"samples":[{"t":0.04,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":0,"queue_ms":0,"queue_f":0,"drop_gops":0,"drop_f":0},{"t":0.31,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":0,"queue_ms":0,"queue_f":0,"drop_gops":0,"drop_f":0},{"t":0.6,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":0,"queue_ms":0,"queue_f":0,"drop_gops":0,"drop_f":0},{"t":0.86,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":0,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":0},{"t":1.15,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3304,"queue_ms":50,"queue_f":2,"drop_gops":0,"drop_f":0},{"t":1.4,"cap_kbps":4000,"target_kbps":1360,"tx_kbps":3304,"queue_ms":300,"queue_f":7,"drop_gops":0,"drop_f":0},{"t":1.65,"cap_kbps":4000,"target_kbps":1360,"tx_kbps":3304,"queue_ms":450,"queue_f":10,"drop_gops":0,"drop_f":0},{"t":1.9,"cap_kbps":4000,"target_kbps":1360,"tx_kbps":3304,"queue_ms":0,"queue_f":0,"drop_gops":1,"drop_f":15},{"t":2.15,"cap_kbps":4000,"target_kbps":1360,"tx_kbps":3304,"queue_ms":0,"queue_f":0,"drop_gops":1,"drop_f":20},{"t":2.45,"cap_kbps":4000,"target_kbps":1360,"tx_kbps":2329,"queue_ms":0,"queue_f":1,"drop_gops":1,"drop_f":21},{"t":2.7,"cap_kbps":4000,"target_kbps":1360,"tx_kbps":2329,"queue_ms":0,"queue_f":1,"drop_gops":1,"drop_f":21},{"t":3.0,"cap_kbps":4000,"target_kbps":1360,"tx_kbps":2329,"queue_ms":0,"queue_f":1,"drop_gops":1,"drop_f":21},{"t":3.25,"cap_kbps":4000,"target_kbps":1360,"tx_kbps":2329,"queue_ms":0,"queue_f":1,"drop_gops":1,"drop_f":21},{"t":3.55,"cap_kbps":4000,"target_kbps":1360,"tx_kbps":3072,"queue_ms":0,"queue_f":1,"drop_gops":1,"drop_f":21},{"t":3.8,"cap_kbps":4000,"target_kbps":1360,"tx_kbps":3072,"queue_ms":0,"queue_f":1,"drop_gops":1,"drop_f":21},{"t":4.1,"cap_kbps":450,"target_kbps":1360,"tx_kbps":3072,"queue_ms":0,"queue_f":1,"drop_gops":1,"drop_f":21},{"t":4.35,"cap_kbps":450,"target_kbps":1360,"tx_kbps":1722,"queue_ms":1,"queue_f":1,"drop_gops":1,"drop_f":21},{"t":4.65,"cap_kbps":450,"target_kbps":1360,"tx_kbps":1722,"queue_ms":0,"queue_f":1,"drop_gops":1,"drop_f":21},{"t":4.95,"cap_kbps":450,"target_kbps":1360,"tx_kbps":1722,"queue_ms":0,"queue_f":1,"drop_gops":1,"drop_f":21},{"t":5.25,"cap_kbps":450,"target_kbps":1360,"tx_kbps":1722,"queue_ms":152,"queue_f":4,"drop_gops":1,"drop_f":21},{"t":5.5,"cap_kbps":450,"target_kbps":976,"tx_kbps":1722,"queue_ms":402,"queue_f":9,"drop_gops":1,"drop_f":21},{"t":5.8,"cap_kbps":450,"target_kbps":976,"tx_kbps":992,"queue_ms":450,"queue_f":10,"drop_gops":1,"drop_f":21},{"t":6.05,"cap_kbps":450,"target_kbps":976,"tx_kbps":992,"queue_ms":700,"queue_f":15,"drop_gops":1,"drop_f":21},{"t":6.3,"cap_kbps":450,"target_kbps":976,"tx_kbps":992,"queue_ms":950,"queue_f":20,"drop_gops":1,"drop_f":21},{"t":6.6,"cap_kbps":450,"target_kbps":976,"tx_kbps":992,"queue_ms":1249,"queue_f":26,"drop_gops":1,"drop_f":21},{"t":6.85,"cap_kbps":450,"target_kbps":976,"tx_kbps":384,"queue_ms":1148,"queue_f":24,"drop_gops":1,"drop_f":21},{"t":7.1,"cap_kbps":450,"target_kbps":976,"tx_kbps":384,"queue_ms":1398,"queue_f":29,"drop_gops":1,"drop_f":21},{"t":7.4,"cap_kbps":450,"target_kbps":745,"tx_kbps":384,"queue_ms":1697,"queue_f":35,"drop_gops":1,"drop_f":21},{"t":7.65,"cap_kbps":450,"target_kbps":745,"tx_kbps":384,"queue_ms":0,"queue_f":0,"drop_gops":2,"drop_f":61},{"t":7.9,"cap_kbps":450,"target_kbps":745,"tx_kbps":510,"queue_ms":0,"queue_f":0,"drop_gops":2,"drop_f":66},{"t":8.15,"cap_kbps":450,"target_kbps":745,"tx_kbps":510,"queue_ms":0,"queue_f":0,"drop_gops":2,"drop_f":71},{"t":8.45,"cap_kbps":450,"target_kbps":745,"tx_kbps":510,"queue_ms":0,"queue_f":1,"drop_gops":2,"drop_f":72},{"t":8.75,"cap_kbps":450,"target_kbps":745,"tx_kbps":510,"queue_ms":201,"queue_f":5,"drop_gops":2,"drop_f":72},{"t":9.05,"cap_kbps":450,"target_kbps":745,"tx_kbps":388,"queue_ms":201,"queue_f":5,"drop_gops":2,"drop_f":72},{"t":9.35,"cap_kbps":450,"target_kbps":745,"tx_kbps":388,"queue_ms":500,"queue_f":11,"drop_gops":2,"drop_f":72},{"t":9.65,"cap_kbps":450,"target_kbps":607,"tx_kbps":388,"queue_ms":800,"queue_f":17,"drop_gops":2,"drop_f":72},{"t":9.95,"cap_kbps":450,"target_kbps":607,"tx_kbps":388,"queue_ms":1101,"queue_f":23,"drop_gops":2,"drop_f":72},{"t":10.25,"cap_kbps":450,"target_kbps":607,"tx_kbps":499,"queue_ms":1100,"queue_f":23,"drop_gops":2,"drop_f":72},{"t":10.5,"cap_kbps":450,"target_kbps":607,"tx_kbps":499,"queue_ms":1350,"queue_f":28,"drop_gops":2,"drop_f":72},{"t":10.8,"cap_kbps":450,"target_kbps":607,"tx_kbps":499,"queue_ms":1649,"queue_f":34,"drop_gops":2,"drop_f":72},{"t":11.05,"cap_kbps":4000,"target_kbps":607,"tx_kbps":499,"queue_ms":0,"queue_f":0,"drop_gops":3,"drop_f":111},{"t":11.35,"cap_kbps":4000,"target_kbps":607,"tx_kbps":499,"queue_ms":0,"queue_f":0,"drop_gops":3,"drop_f":117},{"t":11.6,"cap_kbps":4000,"target_kbps":507,"tx_kbps":499,"queue_ms":0,"queue_f":0,"drop_gops":3,"drop_f":122},{"t":11.9,"cap_kbps":4000,"target_kbps":507,"tx_kbps":372,"queue_ms":1,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":12.15,"cap_kbps":4000,"target_kbps":507,"tx_kbps":372,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":12.4,"cap_kbps":4000,"target_kbps":507,"tx_kbps":372,"queue_ms":0,"queue_f":0,"drop_gops":3,"drop_f":124},{"t":12.7,"cap_kbps":4000,"target_kbps":507,"tx_kbps":372,"queue_ms":1,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":13.0,"cap_kbps":4000,"target_kbps":507,"tx_kbps":1691,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":13.3,"cap_kbps":4000,"target_kbps":507,"tx_kbps":1691,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":13.6,"cap_kbps":4000,"target_kbps":507,"tx_kbps":1691,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":13.85,"cap_kbps":4000,"target_kbps":507,"tx_kbps":1725,"queue_ms":0,"queue_f":0,"drop_gops":3,"drop_f":124},{"t":14.1,"cap_kbps":4000,"target_kbps":507,"tx_kbps":1725,"queue_ms":1,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":14.4,"cap_kbps":4000,"target_kbps":507,"tx_kbps":1725,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":14.65,"cap_kbps":4000,"target_kbps":507,"tx_kbps":1725,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":14.9,"cap_kbps":4000,"target_kbps":507,"tx_kbps":1647,"queue_ms":0,"queue_f":0,"drop_gops":3,"drop_f":124},{"t":15.2,"cap_kbps":4000,"target_kbps":507,"tx_kbps":1647,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":15.45,"cap_kbps":4000,"target_kbps":700,"tx_kbps":1647,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":15.7,"cap_kbps":4000,"target_kbps":700,"tx_kbps":1647,"queue_ms":1,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":16.0,"cap_kbps":4000,"target_kbps":700,"tx_kbps":1746,"queue_ms":0,"queue_f":0,"drop_gops":3,"drop_f":124},{"t":16.3,"cap_kbps":4000,"target_kbps":700,"tx_kbps":1746,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":16.6,"cap_kbps":4000,"target_kbps":700,"tx_kbps":1746,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":16.9,"cap_kbps":4000,"target_kbps":700,"tx_kbps":1783,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":17.15,"cap_kbps":4000,"target_kbps":700,"tx_kbps":1783,"queue_ms":0,"queue_f":0,"drop_gops":3,"drop_f":124},{"t":17.45,"cap_kbps":4000,"target_kbps":700,"tx_kbps":1783,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":17.75,"cap_kbps":4000,"target_kbps":700,"tx_kbps":1783,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":18.05,"cap_kbps":4000,"target_kbps":700,"tx_kbps":1611,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":18.3,"cap_kbps":4000,"target_kbps":700,"tx_kbps":1611,"queue_ms":0,"queue_f":0,"drop_gops":3,"drop_f":124},{"t":18.55,"cap_kbps":4000,"target_kbps":700,"tx_kbps":1611,"queue_ms":0,"queue_f":0,"drop_gops":3,"drop_f":124},{"t":18.8,"cap_kbps":4000,"target_kbps":700,"tx_kbps":1611,"queue_ms":0,"queue_f":0,"drop_gops":3,"drop_f":124},{"t":19.1,"cap_kbps":4000,"target_kbps":1050,"tx_kbps":1664,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":19.35,"cap_kbps":4000,"target_kbps":1050,"tx_kbps":1664,"queue_ms":1,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":19.66,"cap_kbps":4000,"target_kbps":1050,"tx_kbps":1664,"queue_ms":0,"queue_f":0,"drop_gops":3,"drop_f":124},{"t":19.95,"cap_kbps":4000,"target_kbps":1050,"tx_kbps":1763,"queue_ms":1,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":20.25,"cap_kbps":4000,"target_kbps":1050,"tx_kbps":1763,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":20.5,"cap_kbps":4000,"target_kbps":1050,"tx_kbps":1763,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":20.75,"cap_kbps":4000,"target_kbps":1050,"tx_kbps":1763,"queue_ms":0,"queue_f":0,"drop_gops":3,"drop_f":124},{"t":21.0,"cap_kbps":4000,"target_kbps":1050,"tx_kbps":1628,"queue_ms":0,"queue_f":0,"drop_gops":3,"drop_f":124},{"t":21.3,"cap_kbps":4000,"target_kbps":1050,"tx_kbps":1628,"queue_ms":0,"queue_f":0,"drop_gops":3,"drop_f":124},{"t":21.55,"cap_kbps":4000,"target_kbps":1050,"tx_kbps":1628,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":21.85,"cap_kbps":650,"target_kbps":1050,"tx_kbps":1628,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":22.1,"cap_kbps":650,"target_kbps":1050,"tx_kbps":1680,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":22.4,"cap_kbps":650,"target_kbps":1350,"tx_kbps":1680,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":22.65,"cap_kbps":650,"target_kbps":1350,"tx_kbps":1680,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":22.95,"cap_kbps":650,"target_kbps":1350,"tx_kbps":1680,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":23.2,"cap_kbps":650,"target_kbps":1350,"tx_kbps":1763,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":23.45,"cap_kbps":650,"target_kbps":1350,"tx_kbps":1763,"queue_ms":0,"queue_f":1,"drop_gops":3,"drop_f":124},{"t":23.75,"cap_kbps":650,"target_kbps":1350,"tx_kbps":1763,"queue_ms":250,"queue_f":6,"drop_gops":3,"drop_f":124},{"t":24.0,"cap_kbps":650,"target_kbps":1350,"tx_kbps":1763,"queue_ms":500,"queue_f":11,"drop_gops":3,"drop_f":124},{"t":24.3,"cap_kbps":650,"target_kbps":1350,"tx_kbps":671,"queue_ms":449,"queue_f":10,"drop_gops":3,"drop_f":124},{"t":24.55,"cap_kbps":650,"target_kbps":970,"tx_kbps":671,"queue_ms":702,"queue_f":15,"drop_gops":3,"drop_f":124},{"t":24.8,"cap_kbps":650,"target_kbps":970,"tx_kbps":671,"queue_ms":952,"queue_f":20,"drop_gops":3,"drop_f":124},{"t":25.1,"cap_kbps":650,"target_kbps":970,"tx_kbps":671,"queue_ms":1000,"queue_f":21,"drop_gops":3,"drop_f":124},{"t":25.35,"cap_kbps":650,"target_kbps":970,"tx_kbps":671,"queue_ms":1251,"queue_f":26,"drop_gops":3,"drop_f":124},{"t":25.6,"cap_kbps":650,"target_kbps":970,"tx_kbps":671,"queue_ms":1501,"queue_f":31,"drop_gops":3,"drop_f":124},{"t":25.9,"cap_kbps":650,"target_kbps":970,"tx_kbps":651,"queue_ms":1447,"queue_f":30,"drop_gops":3,"drop_f":124},{"t":26.15,"cap_kbps":650,"target_kbps":970,"tx_kbps":651,"queue_ms":1697,"queue_f":35,"drop_gops":3,"drop_f":124},{"t":26.4,"cap_kbps":650,"target_kbps":970,"tx_kbps":651,"queue_ms":0,"queue_f":0,"drop_gops":4,"drop_f":164},{"t":26.65,"cap_kbps":650,"target_kbps":742,"tx_kbps":651,"queue_ms":0,"queue_f":0,"drop_gops":4,"drop_f":169},{"t":26.96,"cap_kbps":650,"target_kbps":742,"tx_kbps":651,"queue_ms":0,"queue_f":0,"drop_gops":4,"drop_f":175},{"t":27.25,"cap_kbps":650,"target_kbps":742,"tx_kbps":539,"queue_ms":0,"queue_f":0,"drop_gops":4,"drop_f":176},{"t":27.5,"cap_kbps":650,"target_kbps":742,"tx_kbps":539,"queue_ms":0,"queue_f":1,"drop_gops":4,"drop_f":176},{"t":27.75,"cap_kbps":650,"target_kbps":742,"tx_kbps":539,"queue_ms":150,"queue_f":4,"drop_gops":4,"drop_f":176},{"t":28.0,"cap_kbps":650,"target_kbps":742,"tx_kbps":539,"queue_ms":400,"queue_f":9,"drop_gops":4,"drop_f":176},{"t":28.25,"cap_kbps":650,"target_kbps":742,"tx_kbps":539,"queue_ms":651,"queue_f":14,"drop_gops":4,"drop_f":176},{"t":28.55,"cap_kbps":650,"target_kbps":742,"tx_kbps":689,"queue_ms":599,"queue_f":13,"drop_gops":4,"drop_f":176}],"descents":null,"ffmpeg_err_list":[],"whole_gop":true,"name":"Production: LogDescend + LadderAscend + Whole-GOP + Force-IDR","events":[{"t":1.4,"type":"descend","from":2000,"to":1360,"label":"LogDescend 2000->1360 kbps"},{"t":1.8,"type":"drop-gop","label":"Whole-GOP Drop + Force-IDR"},{"t":5.4,"type":"descend","from":1360,"to":976,"label":"LogDescend 1360->976 kbps"},{"t":7.4,"type":"descend","from":976,"to":745,"label":"LogDescend 976->745 kbps"},{"t":7.45,"type":"drop-gop","label":"Whole-GOP Drop + Force-IDR"},{"t":9.4,"type":"descend","from":745,"to":607,"label":"LogDescend 745->607 kbps"},{"t":10.9,"type":"drop-gop","label":"Whole-GOP Drop + Force-IDR"},{"t":11.4,"type":"descend","from":607,"to":507,"label":"LogDescend 607->507 kbps"},{"t":15.35,"type":"ascend","from":507,"to":700,"label":"LadderAscend 507->700 kbps"},{"t":18.85,"type":"ascend","from":700,"to":1050,"label":"LadderAscend 700->1050 kbps"},{"t":22.35,"type":"ascend","from":1050,"to":1350,"label":"LadderAscend 1050->1350 kbps"},{"t":24.35,"type":"descend","from":1350,"to":970,"label":"LogDescend 1350->970 kbps"},{"t":26.2,"type":"drop-gop","label":"Whole-GOP Drop + Force-IDR"},{"t":26.65,"type":"descend","from":970,"to":742,"label":"LogDescend 970->742 kbps"},{"t":28.65,"type":"descend","from":742,"to":605,"label":"LogDescend 742->605 kbps"}],"encoded":560,"avg_queue_ms":260,"max_queue_ms":1697,"sent":379,"dropped_frames":176,"dbr":true,"ascends":null,"ffmpeg_errors":0,"dropped_gops":4},"live_naive":{"samples":[{"t":0.01,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":0,"queue_ms":0,"queue_f":0,"drop_gops":0,"drop_f":0},{"t":0.3,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":0,"queue_ms":0,"queue_f":0,"drop_gops":0,"drop_f":0},{"t":0.55,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":0,"queue_ms":0,"queue_f":0,"drop_gops":0,"drop_f":0},{"t":0.8,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":0,"queue_ms":0,"queue_f":2,"drop_gops":0,"drop_f":0},{"t":1.05,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":0,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":0},{"t":1.3,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3019,"queue_ms":200,"queue_f":5,"drop_gops":0,"drop_f":0},{"t":1.55,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3019,"queue_ms":401,"queue_f":9,"drop_gops":0,"drop_f":0},{"t":1.85,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3019,"queue_ms":599,"queue_f":13,"drop_gops":0,"drop_f":0},{"t":2.1,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3019,"queue_ms":800,"queue_f":17,"drop_gops":0,"drop_f":0},{"t":2.35,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3417,"queue_ms":1000,"queue_f":21,"drop_gops":0,"drop_f":0},{"t":2.6,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3417,"queue_ms":1200,"queue_f":25,"drop_gops":0,"drop_f":0},{"t":2.85,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3417,"queue_ms":1399,"queue_f":29,"drop_gops":0,"drop_f":0},{"t":3.1,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3417,"queue_ms":1549,"queue_f":32,"drop_gops":0,"drop_f":0},{"t":3.35,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3417,"queue_ms":1799,"queue_f":35,"drop_gops":0,"drop_f":2},{"t":3.6,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3351,"queue_ms":2001,"queue_f":35,"drop_gops":0,"drop_f":6},{"t":3.9,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3351,"queue_ms":2249,"queue_f":35,"drop_gops":0,"drop_f":11},{"t":4.15,"cap_kbps":450,"target_kbps":2000,"tx_kbps":3351,"queue_ms":2449,"queue_f":35,"drop_gops":0,"drop_f":15},{"t":4.4,"cap_kbps":450,"target_kbps":2000,"tx_kbps":3351,"queue_ms":2700,"queue_f":35,"drop_gops":0,"drop_f":20},{"t":4.65,"cap_kbps":450,"target_kbps":2000,"tx_kbps":3351,"queue_ms":2950,"queue_f":35,"drop_gops":0,"drop_f":25},{"t":4.95,"cap_kbps":450,"target_kbps":2000,"tx_kbps":1802,"queue_ms":3201,"queue_f":35,"drop_gops":0,"drop_f":30},{"t":5.2,"cap_kbps":450,"target_kbps":2000,"tx_kbps":1802,"queue_ms":3451,"queue_f":35,"drop_gops":0,"drop_f":35},{"t":5.5,"cap_kbps":450,"target_kbps":2000,"tx_kbps":1802,"queue_ms":3750,"queue_f":35,"drop_gops":0,"drop_f":41},{"t":5.75,"cap_kbps":450,"target_kbps":2000,"tx_kbps":1802,"queue_ms":4002,"queue_f":35,"drop_gops":0,"drop_f":46},{"t":6.0,"cap_kbps":450,"target_kbps":2000,"tx_kbps":392,"queue_ms":4202,"queue_f":35,"drop_gops":0,"drop_f":50},{"t":6.3,"cap_kbps":450,"target_kbps":2000,"tx_kbps":392,"queue_ms":4502,"queue_f":35,"drop_gops":0,"drop_f":56},{"t":6.6,"cap_kbps":450,"target_kbps":2000,"tx_kbps":392,"queue_ms":4800,"queue_f":35,"drop_gops":0,"drop_f":62},{"t":6.85,"cap_kbps":450,"target_kbps":2000,"tx_kbps":392,"queue_ms":5050,"queue_f":35,"drop_gops":0,"drop_f":67},{"t":7.1,"cap_kbps":450,"target_kbps":2000,"tx_kbps":293,"queue_ms":5249,"queue_f":35,"drop_gops":0,"drop_f":71},{"t":7.36,"cap_kbps":450,"target_kbps":2000,"tx_kbps":293,"queue_ms":5506,"queue_f":35,"drop_gops":0,"drop_f":76},{"t":7.65,"cap_kbps":450,"target_kbps":2000,"tx_kbps":293,"queue_ms":5801,"queue_f":35,"drop_gops":0,"drop_f":82},{"t":7.95,"cap_kbps":450,"target_kbps":2000,"tx_kbps":293,"queue_ms":6098,"queue_f":35,"drop_gops":0,"drop_f":88},{"t":8.2,"cap_kbps":450,"target_kbps":2000,"tx_kbps":239,"queue_ms":6250,"queue_f":34,"drop_gops":0,"drop_f":92},{"t":8.45,"cap_kbps":450,"target_kbps":2000,"tx_kbps":239,"queue_ms":6500,"queue_f":35,"drop_gops":0,"drop_f":96},{"t":8.7,"cap_kbps":450,"target_kbps":2000,"tx_kbps":239,"queue_ms":6751,"queue_f":35,"drop_gops":0,"drop_f":101},{"t":8.95,"cap_kbps":450,"target_kbps":2000,"tx_kbps":239,"queue_ms":7002,"queue_f":35,"drop_gops":0,"drop_f":106},{"t":9.26,"cap_kbps":450,"target_kbps":2000,"tx_kbps":239,"queue_ms":7305,"queue_f":35,"drop_gops":0,"drop_f":112},{"t":9.55,"cap_kbps":450,"target_kbps":2000,"tx_kbps":662,"queue_ms":7552,"queue_f":35,"drop_gops":0,"drop_f":117},{"t":9.8,"cap_kbps":450,"target_kbps":2000,"tx_kbps":662,"queue_ms":7802,"queue_f":35,"drop_gops":0,"drop_f":122},{"t":10.05,"cap_kbps":450,"target_kbps":2000,"tx_kbps":662,"queue_ms":8052,"queue_f":35,"drop_gops":0,"drop_f":127},{"t":10.35,"cap_kbps":450,"target_kbps":2000,"tx_kbps":662,"queue_ms":8352,"queue_f":35,"drop_gops":0,"drop_f":133},{"t":10.65,"cap_kbps":450,"target_kbps":2000,"tx_kbps":249,"queue_ms":8600,"queue_f":35,"drop_gops":0,"drop_f":138},{"t":10.95,"cap_kbps":450,"target_kbps":2000,"tx_kbps":249,"queue_ms":8899,"queue_f":35,"drop_gops":0,"drop_f":144},{"t":11.2,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":249,"queue_ms":9050,"queue_f":35,"drop_gops":0,"drop_f":147},{"t":11.45,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":249,"queue_ms":9148,"queue_f":35,"drop_gops":0,"drop_f":149},{"t":11.7,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":2207,"queue_ms":9349,"queue_f":35,"drop_gops":0,"drop_f":153},{"t":11.95,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":2207,"queue_ms":9448,"queue_f":35,"drop_gops":0,"drop_f":155},{"t":12.2,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":2207,"queue_ms":9652,"queue_f":35,"drop_gops":0,"drop_f":159},{"t":12.45,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":2207,"queue_ms":9602,"queue_f":34,"drop_gops":0,"drop_f":159},{"t":12.75,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":2898,"queue_ms":8800,"queue_f":29,"drop_gops":0,"drop_f":159},{"t":13.0,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":2898,"queue_ms":5901,"queue_f":31,"drop_gops":0,"drop_f":159},{"t":13.25,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":2898,"queue_ms":1450,"queue_f":24,"drop_gops":0,"drop_f":159},{"t":13.55,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":2898,"queue_ms":850,"queue_f":18,"drop_gops":0,"drop_f":159},{"t":13.8,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":2898,"queue_ms":852,"queue_f":18,"drop_gops":0,"drop_f":159},{"t":14.1,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3120,"queue_ms":649,"queue_f":14,"drop_gops":0,"drop_f":159},{"t":14.4,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3120,"queue_ms":301,"queue_f":7,"drop_gops":0,"drop_f":159},{"t":14.7,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3120,"queue_ms":102,"queue_f":3,"drop_gops":0,"drop_f":159},{"t":15.0,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3581,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":15.25,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3581,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":15.5,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3581,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":15.8,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":3581,"queue_ms":0,"queue_f":0,"drop_gops":0,"drop_f":159},{"t":16.05,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1818,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":16.3,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1818,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":16.6,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1818,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":16.85,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1818,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":17.1,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1849,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":17.35,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1849,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":17.6,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1849,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":17.85,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1849,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":18.15,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1847,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":18.4,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1847,"queue_ms":0,"queue_f":0,"drop_gops":0,"drop_f":159},{"t":18.7,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1847,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":18.95,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1820,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":19.25,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1820,"queue_ms":0,"queue_f":0,"drop_gops":0,"drop_f":159},{"t":19.55,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1820,"queue_ms":0,"queue_f":0,"drop_gops":0,"drop_f":159},{"t":19.8,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1820,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":20.1,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1848,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":20.35,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1848,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":20.6,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1848,"queue_ms":0,"queue_f":0,"drop_gops":0,"drop_f":159},{"t":20.9,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1848,"queue_ms":0,"queue_f":0,"drop_gops":0,"drop_f":159},{"t":21.2,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1801,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":21.5,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1801,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":21.8,"cap_kbps":4000,"target_kbps":2000,"tx_kbps":1801,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":22.05,"cap_kbps":650,"target_kbps":2000,"tx_kbps":1822,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":22.3,"cap_kbps":650,"target_kbps":2000,"tx_kbps":1822,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":22.55,"cap_kbps":650,"target_kbps":2000,"tx_kbps":1822,"queue_ms":0,"queue_f":0,"drop_gops":0,"drop_f":159},{"t":22.85,"cap_kbps":650,"target_kbps":2000,"tx_kbps":1822,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":23.15,"cap_kbps":650,"target_kbps":2000,"tx_kbps":1892,"queue_ms":0,"queue_f":1,"drop_gops":0,"drop_f":159},{"t":23.45,"cap_kbps":650,"target_kbps":2000,"tx_kbps":1892,"queue_ms":100,"queue_f":3,"drop_gops":0,"drop_f":159},{"t":23.7,"cap_kbps":650,"target_kbps":2000,"tx_kbps":1892,"queue_ms":350,"queue_f":8,"drop_gops":0,"drop_f":159},{"t":23.95,"cap_kbps":650,"target_kbps":2000,"tx_kbps":1892,"queue_ms":351,"queue_f":8,"drop_gops":0,"drop_f":159},{"t":24.2,"cap_kbps":650,"target_kbps":2000,"tx_kbps":1892,"queue_ms":602,"queue_f":13,"drop_gops":0,"drop_f":159},{"t":24.5,"cap_kbps":650,"target_kbps":2000,"tx_kbps":1892,"queue_ms":901,"queue_f":19,"drop_gops":0,"drop_f":159},{"t":24.8,"cap_kbps":650,"target_kbps":2000,"tx_kbps":693,"queue_ms":947,"queue_f":20,"drop_gops":0,"drop_f":159},{"t":25.05,"cap_kbps":650,"target_kbps":2000,"tx_kbps":693,"queue_ms":1199,"queue_f":25,"drop_gops":0,"drop_f":159},{"t":25.35,"cap_kbps":650,"target_kbps":2000,"tx_kbps":693,"queue_ms":1151,"queue_f":24,"drop_gops":0,"drop_f":159},{"t":25.65,"cap_kbps":650,"target_kbps":2000,"tx_kbps":693,"queue_ms":1449,"queue_f":30,"drop_gops":0,"drop_f":159},{"t":25.9,"cap_kbps":650,"target_kbps":2000,"tx_kbps":693,"queue_ms":1699,"queue_f":35,"drop_gops":0,"drop_f":159},{"t":26.15,"cap_kbps":650,"target_kbps":2000,"tx_kbps":693,"queue_ms":1949,"queue_f":35,"drop_gops":0,"drop_f":164},{"t":26.45,"cap_kbps":650,"target_kbps":2000,"tx_kbps":662,"queue_ms":1950,"queue_f":35,"drop_gops":0,"drop_f":164},{"t":26.75,"cap_kbps":650,"target_kbps":2000,"tx_kbps":662,"queue_ms":2249,"queue_f":35,"drop_gops":0,"drop_f":170},{"t":27.0,"cap_kbps":650,"target_kbps":2000,"tx_kbps":662,"queue_ms":2501,"queue_f":35,"drop_gops":0,"drop_f":175},{"t":27.3,"cap_kbps":650,"target_kbps":2000,"tx_kbps":662,"queue_ms":2551,"queue_f":35,"drop_gops":0,"drop_f":176},{"t":27.55,"cap_kbps":650,"target_kbps":2000,"tx_kbps":662,"queue_ms":2801,"queue_f":35,"drop_gops":0,"drop_f":181},{"t":27.8,"cap_kbps":650,"target_kbps":2000,"tx_kbps":662,"queue_ms":3051,"queue_f":35,"drop_gops":0,"drop_f":186},{"t":28.05,"cap_kbps":650,"target_kbps":2000,"tx_kbps":616,"queue_ms":3050,"queue_f":34,"drop_gops":0,"drop_f":187},{"t":28.35,"cap_kbps":650,"target_kbps":2000,"tx_kbps":616,"queue_ms":3351,"queue_f":35,"drop_gops":0,"drop_f":192},{"t":28.65,"cap_kbps":650,"target_kbps":2000,"tx_kbps":616,"queue_ms":3650,"queue_f":35,"drop_gops":0,"drop_f":198}],"descents":0,"ffmpeg_err_list":[],"whole_gop":false,"name":"Baseline: Fixed 2000 kbps + Naive Frame Drop","events":[],"encoded":560,"avg_queue_ms":2532,"max_queue_ms":9652,"sent":338,"dropped_frames":198,"dbr":false,"ascends":0,"ffmpeg_errors":0,"dropped_gops":0},"sim_4way":[{"util_pct":83,"max_latency_ms":1467,"corrupted":390,"name":"Fixed 3000k + Naive Drop","delivered":1401,"dropped_frames":399,"total_frames":1800,"avg_kbps":3000,"switches":0,"avg_latency_ms":497,"dropped_gops":0},{"util_pct":82,"max_latency_ms":2266,"corrupted":0,"name":"Fixed 3000k + Whole-GOP","delivered":1338,"dropped_frames":462,"total_frames":1800,"avg_kbps":3000,"switches":0,"avg_latency_ms":292,"dropped_gops":11},{"util_pct":52,"max_latency_ms":1800,"corrupted":0,"name":"Linear AIMD + Whole-GOP","delivered":1607,"dropped_frames":193,"total_frames":1800,"avg_kbps":1647,"switches":15,"avg_latency_ms":106,"dropped_gops":5},{"util_pct":71,"max_latency_ms":1434,"corrupted":0,"name":"LogDescend + Ladder + Whole-GOP","delivered":1742,"dropped_frames":58,"total_frames":1800,"avg_kbps":2019,"switches":11,"avg_latency_ms":104,"dropped_gops":1}]};
+
+// --- 1. KPI Cards ---
+const prod = DATA.live_prod;
+const naive = DATA.live_naive;
+const latDropPct = Math.round((1 - prod.avg_queue_ms / Math.max(1, naive.avg_queue_ms)) * 100);
+const peakDropPct = Math.round((1 - prod.max_queue_ms / Math.max(1, naive.max_queue_ms)) * 100);
+const simNaive = DATA.sim_4way[0];
+const simProd  = DATA.sim_4way[3];
+
+document.getElementById('kpis').innerHTML = `
+  <div class="kpi">
+    <div class="kpi-label">真實 TCP 平均排隊延遲</div>
+    <div class="kpi-val c-green">${prod.avg_queue_ms} ms</div>
+    <div class="kpi-sub">Baseline 為 <b class="c-red">${naive.avg_queue_ms} ms</b>（降低 <b>${latDropPct}%</b>）</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-label">真實 TCP 峰值延遲 (Bufferbloat)</div>
+    <div class="kpi-val c-cyan">${prod.max_queue_ms} ms</div>
+    <div class="kpi-sub">Baseline 飆升至 <b class="c-red">${naive.max_queue_ms} ms</b>（降低 <b>${peakDropPct}%</b>）</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-label">真實 FFmpeg H.264 解碼錯誤 / 破圖</div>
+    <div class="kpi-val c-green">${prod.ffmpeg_errors} 錯誤</div>
+    <div class="kpi-sub">觸發 ${prod.dropped_gops} 次 Whole-GOP Drop + Force-IDR 皆零花屏</div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-label">60 秒對照模擬破圖幀數</div>
+    <div class="kpi-val c-green">${simProd.corrupted} 幀</div>
+    <div class="kpi-sub">Fixed + Naive 產生 <b class="c-red">${simNaive.corrupted} 幀破圖</b></div>
+  </div>
+  <div class="kpi">
+    <div class="kpi-label">真實送達有效影格 (28s @ 20fps)</div>
+    <div class="kpi-val c-amber">${prod.sent} / ${prod.encoded}</div>
+    <div class="kpi-sub">Baseline 僅 ${naive.sent} 幀（降速 ${prod.descents} 次 / 升速 ${prod.ascends} 次）</div>
+  </div>
+`;
+
+// --- Helper: Crisp HiDPI Canvas ---
+function setupCanvas(id) {
+  const c = document.getElementById(id);
+  const dpr = window.devicePixelRatio || 1;
+  const rect = c.getBoundingClientRect();
+  c.width = rect.width * dpr;
+  c.height = rect.height * dpr;
+  const ctx = c.getContext('2d');
+  ctx.scale(dpr, dpr);
+  return { c, ctx, w: rect.width, h: rect.height };
+}
+
+// --- 2. Line Chart Renderer ---
+function drawTimeSeries(canvasId, tipId, cfg) {
+  const { c, ctx, w, h } = setupCanvas(canvasId);
+  const pad = { l: 58, r: 22, t: 24, b: 36 };
+  const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+  const maxX = cfg.maxX, maxY = cfg.maxY;
+  const sx = x => pad.l + (x / maxX) * pw;
+  const sy = y => pad.t + ph - (Math.min(y, maxY) / maxY) * ph;
+
+  function render(hoverX) {
+    ctx.clearRect(0, 0, w, h);
+    // Congestion shaded regions (4..11s and 22..28s)
+    ctx.fillStyle = 'rgba(244,63,94,0.07)';
+    ctx.fillRect(sx(4), pad.t, sx(11) - sx(4), ph);
+    ctx.fillRect(sx(22), pad.t, sx(Math.min(28, maxX)) - sx(22), ph);
+    ctx.fillStyle = 'rgba(244,63,94,0.45)';
+    ctx.font = '11px system-ui';
+    ctx.fillText('擁塞期 450 kbps', sx(4) + 6, pad.t + 14);
+    ctx.fillText('擁塞期 650 kbps', sx(22) + 6, pad.t + 14);
+
+    // Grid & Y labels
+    ctx.strokeStyle = '#1e2b45'; ctx.lineWidth = 1;
+    ctx.fillStyle = '#8ea0bf'; ctx.font = '11px system-ui'; ctx.textAlign = 'right';
+    for (let i = 0; i <= 5; i++) {
+      const yv = (maxY / 5) * i, y = sy(yv);
+      ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+      ctx.fillText(Math.round(yv) + cfg.unit, pad.l - 8, y + 4);
+    }
+    // X labels
+    ctx.textAlign = 'center';
+    for (let t = 0; t <= maxX; t += 4) {
+      const x = sx(t);
+      ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ph); ctx.stroke();
+      ctx.fillText(t + 's', x, h - 12);
+    }
+
+    // Series
+    for (const s of cfg.series) {
+      ctx.save();
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = s.width || 2.2;
+      if (s.dash) ctx.setLineDash(s.dash);
+      ctx.beginPath();
+      s.data.forEach((pt, idx) => {
+        const x = sx(pt.t), y = sy(pt.v);
+        if (idx === 0) ctx.moveTo(x, y);
+        else if (s.step) { ctx.lineTo(x, sy(s.data[idx-1].v)); ctx.lineTo(x, y); }
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      if (s.fill) {
+        const last = s.data[s.data.length - 1];
+        if (last) {
+          ctx.lineTo(sx(last.t), pad.t + ph);
+          ctx.lineTo(sx(s.data[0].t), pad.t + ph);
+          ctx.closePath();
+          ctx.fillStyle = s.fill;
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    // Event markers (Whole-GOP drops)
+    if (cfg.markers) {
+      for (const m of cfg.markers) {
+        const x = sx(m.t);
+        ctx.strokeStyle = 'rgba(245,158,11,0.55)';
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ph); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath(); ctx.arc(x, pad.t + 6, 4, 0, Math.PI * 2); ctx.fill();
+      }
+    }
+
+    if (hoverX !== null) {
+      ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(hoverX, pad.t); ctx.lineTo(hoverX, pad.t + ph); ctx.stroke();
+    }
+  }
+
+  render(null);
+
+  const tip = document.getElementById(tipId);
+  c.onmousemove = e => {
+    const r = c.getBoundingClientRect();
+    const mx = e.clientX - r.left;
+    if (mx < pad.l || mx > w - pad.r) { tip.style.display = 'none'; render(null); return; }
+    const t = ((mx - pad.l) / pw) * maxX;
+    render(mx);
+    let html = `<div style="font-weight:700;margin-bottom:4px">時間 t = ${t.toFixed(1)}s</div>`;
+    for (const s of cfg.series) {
+      let best = s.data[0];
+      for (const pt of s.data) if (Math.abs(pt.t - t) < Math.abs(best.t - t)) best = pt;
+      html += `<div><span class="dot" style="background:${s.color};margin-right:6px"></span>${s.label}: <b>${best.v}${cfg.unit}</b></div>`;
+    }
+    tip.innerHTML = html;
+    tip.style.display = 'block';
+    tip.style.left = Math.min(w - 220, Math.max(10, mx + 14)) + 'px';
+    tip.style.top = '16px';
+  };
+  c.onmouseleave = () => { tip.style.display = 'none'; render(null); };
+}
+
+// --- 3. Bar Chart Renderer ---
+function drawBarChart(canvasId, items, unit) {
+  const { ctx, w, h } = setupCanvas(canvasId);
+  const pad = { l: 54, r: 20, t: 24, b: 54 };
+  const pw = w - pad.l - pad.r, ph = h - pad.t - pad.b;
+  const maxY = Math.max(10, ...items.map(i => i.v)) * 1.18;
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.strokeStyle = '#1e2b45'; ctx.fillStyle = '#8ea0bf'; ctx.font = '11px system-ui'; ctx.textAlign = 'right';
+  for (let i = 0; i <= 4; i++) {
+    const yv = (maxY / 4) * i, y = pad.t + ph - (yv / maxY) * ph;
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+    ctx.fillText(Math.round(yv), pad.l - 8, y + 4);
+  }
+
+  const slot = pw / items.length, bw = Math.min(64, slot * 0.52);
+  items.forEach((it, idx) => {
+    const cx = pad.l + slot * idx + slot / 2;
+    const bh = (it.v / maxY) * ph;
+    const y = pad.t + ph - bh;
+    ctx.fillStyle = it.color;
+    ctx.fillRect(cx - bw / 2, y, bw, Math.max(2, bh));
+    ctx.fillStyle = '#e6edf7'; ctx.font = 'bold 12px system-ui'; ctx.textAlign = 'center';
+    ctx.fillText(it.v + unit, cx, y - 7);
+    ctx.fillStyle = '#9fb0cc'; ctx.font = '11px system-ui';
+    const parts = it.label.split(' + ');
+    parts.forEach((p, pi) => ctx.fillText(p, cx, pad.t + ph + 16 + pi * 14));
+  });
+}
+
+// --- Render All Charts ---
+const maxT = Math.max(...prod.samples.map(s => s.t), ...naive.samples.map(s => s.t), 28);
+
+drawTimeSeries('bitrateChart', 'bitrateTip', {
+  maxX: maxT, maxY: 4200, unit: ' kbps',
+  markers: prod.events.filter(e => e.type === 'drop-gop'),
+  series: [
+    { label: 'TCP 頻寬上限', color: '#64748b', dash: [6, 4], width: 1.8, step: true, data: prod.samples.map(s => ({ t: s.t, v: s.cap_kbps })) },
+    { label: '實測 TX 速率', color: '#38bdf8', width: 1.8, fill: 'rgba(56,189,248,0.08)', data: prod.samples.map(s => ({ t: s.t, v: s.tx_kbps })) },
+    { label: 'DBR 目標碼率', color: '#22c55e', width: 2.8, step: true, data: prod.samples.map(s => ({ t: s.t, v: s.target_kbps })) }
+  ]
+});
+
+const maxLat = Math.max(...prod.samples.map(s => s.queue_ms), ...naive.samples.map(s => s.queue_ms), 2000) * 1.1;
+drawTimeSeries('latencyChart', 'latencyTip', {
+  maxX: maxT, maxY: maxLat, unit: ' ms',
+  series: [
+    { label: 'Baseline (Fixed+Naive)', color: '#f43f5e', width: 2.3, fill: 'rgba(244,63,94,0.12)', data: naive.samples.map(s => ({ t: s.t, v: s.queue_ms })) },
+    { label: 'Production (DBR+WholeGOP)', color: '#22c55e', width: 2.6, fill: 'rgba(34,197,94,0.15)', data: prod.samples.map(s => ({ t: s.t, v: s.queue_ms })) }
+  ]
+});
+
+drawBarChart('corruptChart', [
+  { label: 'Fixed 3000k + Naive', v: DATA.sim_4way[0].corrupted, color: '#f43f5e' },
+  { label: 'Fixed 3000k + Whole-GOP', v: DATA.sim_4way[1].corrupted, color: '#f59e0b' },
+  { label: 'Linear AIMD + Whole-GOP', v: DATA.sim_4way[2].corrupted, color: '#38bdf8' },
+  { label: 'LogDescend+Ladder + Whole-GOP', v: DATA.sim_4way[3].corrupted, color: '#22c55e' }
+], ' 幀');
+
+drawBarChart('simLatChart', [
+  { label: 'Fixed 3000k + Naive', v: DATA.sim_4way[0].avg_latency_ms, color: '#f43f5e' },
+  { label: 'Fixed 3000k + Whole-GOP', v: DATA.sim_4way[1].avg_latency_ms, color: '#f59e0b' },
+  { label: 'Linear AIMD + Whole-GOP', v: DATA.sim_4way[2].avg_latency_ms, color: '#38bdf8' },
+  { label: 'LogDescend+Ladder + Whole-GOP', v: DATA.sim_4way[3].avg_latency_ms, color: '#22c55e' }
+], ' ms');
+
+// --- Summary Table ---
+document.getElementById('summaryTable').innerHTML = `
+  <thead><tr>
+    <th>實驗組別</th><th>模式</th><th>送達影格</th><th>丟棄 GOP / 幀</th>
+    <th>破圖 / 解碼錯誤</th><th>平均延遲</th><th>峰值延遲</th>
+  </tr></thead>
+  <tbody>
+    <tr>
+      <td><b>[真實 TCP 28s] Production</b></td><td>LogDescend + Ladder + Whole-GOP + Force-IDR</td>
+      <td class="c-green"><b>${prod.sent} / ${prod.encoded}</b></td>
+      <td>${prod.dropped_gops} GOP (${prod.dropped_frames}f)</td>
+      <td class="c-green"><b>${prod.ffmpeg_errors} (FFmpeg 實測)</b></td>
+      <td class="c-green"><b>${prod.avg_queue_ms} ms</b></td>
+      <td class="c-green"><b>${prod.max_queue_ms} ms</b></td>
+    </tr>
+    <tr>
+      <td><b>[真實 TCP 28s] Baseline</b></td><td>Fixed 2000k + Naive Tail-Drop</td>
+      <td>${naive.sent} / ${naive.encoded}</td>
+      <td>0 GOP (${naive.dropped_frames}f)</td>
+      <td>${naive.ffmpeg_errors} (FFmpeg 實測)</td>
+      <td class="c-red"><b>${naive.avg_queue_ms} ms</b></td>
+      <td class="c-red"><b>${naive.max_queue_ms} ms</b></td>
+    </tr>
+    ${DATA.sim_4way.map(r => `
+      <tr>
+        <td>[60s 模擬] ${r.name}</td><td>${r.avg_kbps} avg kbps (${r.switches} 次調速)</td>
+        <td>${r.delivered} / ${r.total_frames}</td>
+        <td>${r.dropped_gops} GOP (${r.dropped_frames}f)</td>
+        <td class="${r.corrupted > 0 ? 'c-red' : 'c-green'}"><b>${r.corrupted} 幀</b></td>
+        <td>${r.avg_latency_ms} ms</td>
+        <td>${r.max_latency_ms} ms</td>
+      </tr>`).join('')}
+  </tbody>
+`;
+
+// --- Events Table ---
+document.getElementById('eventsTable').innerHTML = `
+  <thead><tr><th>時間 (t)</th><th>事件類型</th><th>說明</th></tr></thead>
+  <tbody>
+    ${prod.events.map(ev => {
+      const cls = ev.type === 'descend' ? 'p-desc' : ev.type === 'ascend' ? 'p-asc' : 'p-gop';
+      const tag = ev.type === 'descend' ? 'Logarithmic Descend' : ev.type === 'ascend' ? 'Ladder Ascend' : 'Whole-GOP Drop';
+      return `<tr><td>${ev.t.toFixed(2)}s</td><td><span class="pill ${cls}">${tag}</span></td><td>${ev.label}</td></tr>`;
+    }).join('')}
+  </tbody>
+`;
+</script>
+</body>
+</html>

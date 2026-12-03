@@ -45,7 +45,25 @@
            :main      'srs.main})
   (println "Built AOT direct-linked uberjar: target/srs-server.jar"))
 
+(defn publisher-uber
+  "AOT-compile srs.publisher.app with direct-linking into target/srs-publisher.jar."
+  [_]
+  (b/delete {:path class-dir})
+  (b/copy-dir {:src-dirs ["src"] :target-dir class-dir})
+  (b/compile-clj {:basis        @basis
+                  :src-dirs     ["src"]
+                  :ns-compile   ['srs.publisher.app]
+                  :class-dir    class-dir
+                  :java-opts    ["--enable-preview" "--enable-native-access=ALL-UNNAMED"]
+                  :compile-opts {:direct-linking true}})
+  (b/uber {:class-dir class-dir
+           :uber-file "target/srs-publisher.jar"
+           :basis     @basis
+           :main      'srs.publisher.app})
+  (println "Built AOT direct-linked uberjar: target/srs-publisher.jar"))
+
 (defn all [_]
   (clean nil)
   (player-uber nil)
+  (publisher-uber nil)
   (server-uber nil))

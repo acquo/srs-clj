@@ -126,19 +126,58 @@
           (.offer queue {:event :unpublish}))
         (maybe-cleanup-stream! hub stream-key)))))
 
+(defn- drop-oldest-gop-from-queue!
+  "Whole-GOP drop for a full player LinkedBlockingQueue (prevents visual artifacts on slow players).
+   Preserves sequence headers/metadata, drops the oldest GOP up to the next keyframe,
+   and returns true if the player must skip P-frames until the next keyframe."
+  [^LinkedBlockingQueue queue]
+  (let [items (java.util.ArrayList.)]
+    (.drainTo queue items)
+    (let [v          (vec items)
+          kf-indices (vec (keep-indexed (fn [i pkt] (when (gop/video-keyframe? pkt) i)) v))]
+      (if (>= (count kf-indices) 2)
+        (let [start-i (long (nth kf-indices 0))
+              end-i   (long (nth kf-indices 1))]
+          (doseq [[i pkt] (map-indexed vector v)]
+            (when (or (< i start-i) (>= i end-i)
+                      (gop/video-seq-header? pkt)
+                      (gop/audio-seq-header? pkt))
+              (.offer queue pkt)))
+          false)
+        (do
+          (doseq [pkt v]
+            (when (or (gop/video-seq-header? pkt) (gop/audio-seq-header? pkt))
+              (.offer queue pkt)))
+          true)))))
+
 (defn broadcast!
   "Update GOP cache, feed HLS segmenter, and enqueue a media/metadata packet to all subscribed players.
-   Uses non-blocking offer so slow consumers never stall the publisher."
+   Uses Whole-GOP dropping on full player queues so slow players never receive corrupted P-frames."
   [hub stream-key {:keys [^bytes payload] :as packet}]
   (when-let [stream (get @(:streams hub) stream-key)]
-    (let [plen (if payload (alength payload) 0)]
+    (let [plen (if payload (alength payload) 0)
+          kf?  (gop/video-keyframe? packet)
+          vid? (= 9 (:message-type-id packet))
+          seq? (or (gop/video-seq-header? packet) (gop/audio-seq-header? packet))]
       (locking stream
         (swap! (:gop-cache stream) gop/update-cache packet)
-        (doseq [[_ {:keys [^LinkedBlockingQueue queue]}] @(:players stream)]
-          (when-not (.offer queue packet)
-            ;; Queue full: drop oldest frame and offer newest to keep latency low
-            (.poll queue)
-            (.offer queue packet))))
+        (doseq [[_ {:keys [^LinkedBlockingQueue queue awaiting-kf?]}] @(:players stream)]
+          (cond
+            seq?
+            (.offer queue packet)
+
+            (and @awaiting-kf? vid? (not kf?))
+            nil ;; Skip orphaned P-frames until next clean keyframe
+
+            :else
+            (do
+              (when (and @awaiting-kf? kf?)
+                (reset! awaiting-kf? false))
+              (when-not (.offer queue packet)
+                (let [wait-kf? (drop-oldest-gop-from-queue! queue)]
+                  (reset! awaiting-kf? wait-kf?)
+                  (when (or (not wait-kf?) kf? (not vid?))
+                    (.offer queue packet))))))))
       (hls/ingest-packet! (:hls stream) packet)
       (swap! (:stats stream)
              (fn [st]
@@ -163,9 +202,10 @@
       (let [replay (gop/replay-packets @(:gop-cache stream))]
         (doseq [pkt replay]
           (.offer queue pkt))
-        (swap! (:players stream) assoc client-id {:client-id  client-id
-                                                  :queue      queue
-                                                  :started-at (System/currentTimeMillis)})))
+        (swap! (:players stream) assoc client-id {:client-id    client-id
+                                                  :queue        queue
+                                                  :awaiting-kf? (atom false)
+                                                  :started-at   (System/currentTimeMillis)})))
     (update-client! hub client-id {:type   "rtmp-play"
                                    :app    (:app stream-info)
                                    :stream (:name stream-info)})
