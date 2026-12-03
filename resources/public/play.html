@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>srs-clj Cloud Gaming (Moonlight-Style WebRTC + Direct NVENC)</title>
+  <style>
+    :root { --bg: #0b0e14; --panel: #141923; --accent: #38bdf8; --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; --text: #e2e8f0; --muted: #94a3b8; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; height: 100vh; display: flex; flex-direction: column; overflow: hidden; user-select: none; }
+    header { background: var(--panel); border-bottom: 1px solid #1e293b; padding: 8px 14px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; z-index: 10; font-size: 13px; }
+    .brand { font-weight: 700; color: var(--accent); letter-spacing: 0.3px; margin-right: 6px; }
+    input, select, button { background: #0f172a; color: var(--text); border: 1px solid #334155; border-radius: 6px; padding: 5px 9px; font-size: 12px; }
+    button { cursor: pointer; font-weight: 600; transition: background 0.15s; }
+    button:hover { background: #1e293b; }
+    button.primary { background: #0284c7; border-color: #0284c7; color: #fff; }
+    button.primary:hover { background: #0369a1; }
+    button.danger { background: #991b1b; border-color: #b91c1c; color: #fff; }
+    .pill { padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; background: #1e293b; color: var(--muted); }
+    .pill.ok { background: rgba(34,197,94,0.18); color: var(--ok); }
+    .pill.warn { background: rgba(245,158,11,0.18); color: var(--warn); }
+    .spacer { flex: 1; }
+    #stage { position: relative; flex: 1; background: #000; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+    video { width: 100%; height: 100%; object-fit: contain; outline: none; cursor: crosshair; }
+    #hud { position: absolute; top: 10px; left: 10px; background: rgba(11,14,20,0.78); backdrop-filter: blur(6px); border: 1px solid rgba(148,163,184,0.2); border-radius: 8px; padding: 7px 11px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; pointer-events: none; line-height: 1.5; }
+    #hint { position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%); background: rgba(15,23,42,0.85); border: 1px solid #334155; border-radius: 8px; padding: 6px 14px; font-size: 12px; color: var(--muted); pointer-events: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <span class="brand">⚡ srs-clj Cloud Gaming</span>
+    <label>Stream: <input id="streamPath" value="live/screen" style="width:110px" /></label>
+    <label>Input WS: <input id="wsUrl" style="width:190px" /></label>
+    <button id="btnConnect" class="primary">▶ Connect</button>
+    <button id="btnDisconnect" class="danger" disabled>■ Stop</button>
+    <select id="mouseMode" title="Mouse Input Mode">
+      <option value="fps">FPS Pointer Lock (Relative)</option>
+      <option value="abs">Desktop (Absolute)</option>
+    </select>
+    <select id="bitrateSel" title="Live NVENC Bitrate (nvEncReconfigureEncoder)">
+      <option value="1000">1 Mbps</option>
+      <option value="2000">2 Mbps</option>
+      <option value="4000" selected>4 Mbps</option>
+      <option value="8000">8 Mbps</option>
+      <option value="15000">15 Mbps</option>
+    </select>
+    <button id="btnIdr" title="Send Moonlight-style Instant IDR Request">⚡ Force IDR</button>
+    <button id="btnFs">⛶ Fullscreen</button>
+    <span class="spacer"></span>
+    <span id="statusRtc" class="pill">RTC: Idle</span>
+    <span id="statusWs" class="pill">Input: Idle</span>
+  </header>
+
+  <div id="stage">
+    <video id="video" autoplay playsinline muted></video>
+    <div id="hud">
+      <div>RTT: <b id="hudRtt">--</b> ms | Video: <b id="hudRes">--</b> @ <b id="hudFps">--</b> fps</div>
+      <div>Mode: <b id="hudMode">Unlocked</b> | TX Events: <b id="hudTx">0</b></div>
+    </div>
+    <div id="hint">點擊畫面鎖定滑鼠進入 FPS 控制模式（按 <b>ESC</b> 解鎖滑鼠）</div>
+  </div>
+
+  <script>
+    const MAGIC = 0x4D;
+    const PKT_MOUSE_REL   = 0x01;
+    const PKT_MOUSE_ABS   = 0x02;
+    const PKT_MOUSE_BTN   = 0x03;
+    const PKT_MOUSE_WHEEL = 0x04;
+    const PKT_KEY         = 0x05;
+    const PKT_PING        = 0x10;
+    const PKT_PONG        = 0x11;
+    const PKT_IDR_REQ     = 0x12;
+    const PKT_SET_BITRATE = 0x13;
+
+    // Complete DOM KeyboardEvent.code -> PC AT Set-1 Hardware ScanCode [scancode, extended?]
+    const SCANCODES = {
+      Escape:[0x01,0], Digit1:[0x02,0], Digit2:[0x03,0], Digit3:[0x04,0], Digit4:[0x05,0],
+      Digit5:[0x06,0], Digit6:[0x07,0], Digit7:[0x08,0], Digit8:[0x09,0], Digit9:[0x0A,0],
+      Digit0:[0x0B,0], Minus:[0x0C,0], Equal:[0x0D,0], Backspace:[0x0E,0], Tab:[0x0F,0],
+      KeyQ:[0x10,0], KeyW:[0x11,0], KeyE:[0x12,0], KeyR:[0x13,0], KeyT:[0x14,0],
+      KeyY:[0x15,0], KeyU:[0x16,0], KeyI:[0x17,0], KeyO:[0x18,0], KeyP:[0x19,0],
+      BracketLeft:[0x1A,0], BracketRight:[0x1B,0], Enter:[0x1C,0], ControlLeft:[0x1D,0],
+      KeyA:[0x1E,0], KeyS:[0x1F,0], KeyD:[0x20,0], KeyF:[0x21,0], KeyG:[0x22,0],
+      KeyH:[0x23,0], KeyJ:[0x24,0], KeyK:[0x25,0], KeyL:[0x26,0], Semicolon:[0x27,0],
+      Quote:[0x28,0], Backquote:[0x29,0], ShiftLeft:[0x2A,0], Backslash:[0x2B,0],
+      KeyZ:[0x2C,0], KeyX:[0x2D,0], KeyC:[0x2E,0], KeyV:[0x2F,0], KeyB:[0x30,0],
+      KeyN:[0x31,0], KeyM:[0x32,0], Comma:[0x33,0], Period:[0x34,0], Slash:[0x35,0],
+      ShiftRight:[0x36,0], NumpadMultiply:[0x37,0], AltLeft:[0x38,0], Space:[0x39,0],
+      CapsLock:[0x3A,0], F1:[0x3B,0], F2:[0x3C,0], F3:[0x3D,0], F4:[0x3E,0], F5:[0x3F,0],
+      F6:[0x40,0], F7:[0x41,0], F8:[0x42,0], F9:[0x43,0], F10:[0x44,0], NumLock:[0x45,0],
+      ScrollLock:[0x46,0], Numpad7:[0x47,0], Numpad8:[0x48,0], Numpad9:[0x49,0],
+      NumpadSubtract:[0x4A,0], Numpad4:[0x4B,0], Numpad5:[0x4C,0], Numpad6:[0x4D,0],
+      NumpadAdd:[0x4E,0], Numpad1:[0x4F,0], Numpad2:[0x50,0], Numpad3:[0x51,0],
+      Numpad0:[0x52,0], NumpadDecimal:[0x53,0], F11:[0x57,0], F12:[0x58,0],
+      NumpadEnter:[0x1C,1], ControlRight:[0x1D,1], NumpadDivide:[0x35,1], AltRight:[0x38,1],
+      Home:[0x47,1], ArrowUp:[0x48,1], PageUp:[0x49,1], ArrowLeft:[0x4B,1],
+      ArrowRight:[0x4D,1], End:[0x4F,1], ArrowDown:[0x50,1], PageDown:[0x51,1],
+      Insert:[0x52,1], Delete:[0x53,1], MetaLeft:[0x5B,1], MetaRight:[0x5C,1]
+    };
+
+    const $ = id => document.getElementById(id);
+    const video = $('video');
+    $('wsUrl').value = `ws://${location.hostname || '127.0.0.1'}:19900`;
+
+    let pc = null, ws = null, pingTimer = null, statsTimer = null, txCount = 0;
+
+    function sendBin(buf) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(buf);
+        txCount++;
+      }
+    }
+
+    function sendMouseRel(dx, dy) {
+      const ab = new ArrayBuffer(6), dv = new DataView(ab);
+      dv.setUint8(0, MAGIC); dv.setUint8(1, PKT_MOUSE_REL);
+      dv.setInt16(2, Math.max(-32768, Math.min(32767, dx)), false);
+      dv.setInt16(4, Math.max(-32768, Math.min(32767, dy)), false);
+      sendBin(ab);
+    }
+
+    function sendMouseAbs(nx, ny) {
+      const ab = new ArrayBuffer(6), dv = new DataView(ab);
+      dv.setUint8(0, MAGIC); dv.setUint8(1, PKT_MOUSE_ABS);
+      dv.setUint16(2, Math.max(0, Math.min(65535, Math.round(nx * 65535))), false);
+      dv.setUint16(4, Math.max(0, Math.min(65535, Math.round(ny * 65535))), false);
+      sendBin(ab);
+    }
+
+    function sendMouseBtn(domBtn, down) {
+      const map = { 0: 1, 1: 2, 2: 3, 3: 4, 4: 5 };
+      const btn = map[domBtn];
+      if (!btn) return;
+      const ab = new ArrayBuffer(4), dv = new DataView(ab);
+      dv.setUint8(0, MAGIC); dv.setUint8(1, PKT_MOUSE_BTN);
+      dv.setUint8(2, btn); dv.setUint8(3, down ? 1 : 0);
+      sendBin(ab);
+    }
+
+    function sendWheel(deltaY) {
+      const delta = deltaY > 0 ? -120 : 120;
+      const ab = new ArrayBuffer(4), dv = new DataView(ab);
+      dv.setUint8(0, MAGIC); dv.setUint8(1, PKT_MOUSE_WHEEL);
+      dv.setInt16(2, delta, false);
+      sendBin(ab);
+    }
+
+    function sendKey(code, down) {
+      const entry = SCANCODES[code];
+      if (!entry) return;
+      const ab = new ArrayBuffer(5), dv = new DataView(ab);
+      dv.setUint8(0, MAGIC); dv.setUint8(1, PKT_KEY);
+      dv.setUint16(2, entry[0], false);
+      dv.setUint8(4, (down ? 1 : 0) | (entry[1] ? 2 : 0));
+      sendBin(ab);
+    }
+
+    function sendIdr() {
+      const ab = new ArrayBuffer(2), dv = new DataView(ab);
+      dv.setUint8(0, MAGIC); dv.setUint8(1, PKT_IDR_REQ);
+      sendBin(ab);
+    }
+
+    function sendBitrate(kbps) {
+      const ab = new ArrayBuffer(6), dv = new DataView(ab);
+      dv.setUint8(0, MAGIC); dv.setUint8(1, PKT_SET_BITRATE);
+      dv.setUint32(2, kbps, false);
+      sendBin(ab);
+    }
+
+    function sendPing() {
+      const ab = new ArrayBuffer(10), dv = new DataView(ab);
+      dv.setUint8(0, MAGIC); dv.setUint8(1, PKT_PING);
+      dv.setBigInt64(2, BigInt(Date.now()), false);
+      sendBin(ab);
+    }
+
+    function connectWs() {
+      ws = new WebSocket($('wsUrl').value.trim());
+      ws.binaryType = 'arraybuffer';
+      $('statusWs').textContent = 'Input: Connecting...';
+      $('statusWs').className = 'pill warn';
+      ws.onopen = () => {
+        $('statusWs').textContent = 'Input: Live';
+        $('statusWs').className = 'pill ok';
+        sendIdr();
+        pingTimer = setInterval(sendPing, 1000);
+      };
+      ws.onmessage = e => {
+        if (!(e.data instanceof ArrayBuffer) || e.data.byteLength < 10) return;
+        const dv = new DataView(e.data);
+        if (dv.getUint8(0) === MAGIC && dv.getUint8(1) === PKT_PONG) {
+          const rtt = Date.now() - Number(dv.getBigInt64(2, false));
+          $('hudRtt').textContent = rtt;
+        }
+      };
+      ws.onclose = () => {
+        clearInterval(pingTimer);
+        $('statusWs').textContent = 'Input: Closed';
+        $('statusWs').className = 'pill';
+      };
+    }
+
+    async function connectRtc() {
+      const parts = $('streamPath').value.trim().split('/');
+      const app = parts[0] || 'live', stream = parts[1] || 'screen';
+      $('statusRtc').textContent = 'RTC: Negotiating...';
+      $('statusRtc').className = 'pill warn';
+      pc = new RTCPeerConnection({ iceServers: [] });
+      pc.addTransceiver('video', { direction: 'recvonly' });
+      pc.ontrack = ev => {
+        if (ev.receiver && 'playoutDelayHint' in ev.receiver) {
+          ev.receiver.playoutDelayHint = 0;
+        }
+        video.srcObject = ev.streams[0] || new MediaStream([ev.track]);
+        video.play().catch(() => {});
+        setTimeout(sendIdr, 150);
+      };
+      pc.onconnectionstatechange = () => {
+        const s = pc.connectionState;
+        $('statusRtc').textContent = 'RTC: ' + s;
+        $('statusRtc').className = 'pill ' + (s === 'connected' ? 'ok' : 'warn');
+      };
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      const res = await fetch(`/rtc/v1/whep/?app=${encodeURIComponent(app)}&stream=${encodeURIComponent(stream)}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/sdp' }, body: offer.sdp
+      });
+      if (!res.ok) throw new Error('WHEP HTTP ' + res.status);
+      const answerSdp = await res.text();
+      await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+      statsTimer = setInterval(async () => {
+        if (!pc) return;
+        $('hudTx').textContent = txCount;
+        const st = await pc.getStats();
+        st.forEach(r => {
+          if (r.type === 'inbound-rtp' && r.kind === 'video') {
+            $('hudFps').textContent = r.framesPerSecond ?? '--';
+            if (r.frameWidth && r.frameHeight) $('hudRes').textContent = `${r.frameWidth}x${r.frameHeight}`;
+          }
+        });
+      }, 1000);
+    }
+
+    function disconnectAll() {
+      clearInterval(pingTimer); clearInterval(statsTimer);
+      if (ws) { ws.close(); ws = null; }
+      if (pc) { pc.close(); pc = null; }
+      video.srcObject = null;
+      $('btnConnect').disabled = false;
+      $('btnDisconnect').disabled = true;
+      $('statusRtc').textContent = 'RTC: Idle'; $('statusRtc').className = 'pill';
+    }
+
+    $('btnConnect').onclick = async () => {
+      $('btnConnect').disabled = true;
+      $('btnDisconnect').disabled = false;
+      connectWs();
+      try { await connectRtc(); } catch (e) { alert('WebRTC failed: ' + e.message); disconnectAll(); }
+    };
+    $('btnDisconnect').onclick = disconnectAll;
+    $('btnIdr').onclick = sendIdr;
+    $('bitrateSel').onchange = e => sendBitrate(parseInt(e.target.value, 10));
+    $('btnFs').onclick = () => $('stage').requestFullscreen?.();
+
+    // Pointer Lock & Mouse Handling
+    video.addEventListener('click', () => {
+      if ($('mouseMode').value === 'fps' && document.pointerLockElement !== video) {
+        video.requestPointerLock?.();
+      }
+    });
+    document.addEventListener('pointerlockchange', () => {
+      const locked = document.pointerLockElement === video;
+      $('hudMode').textContent = locked ? 'FPS Pointer Lock' : ($('mouseMode').value === 'abs' ? 'Desktop Absolute' : 'Unlocked');
+      $('hint').style.display = locked ? 'none' : 'block';
+    });
+    video.addEventListener('contextmenu', e => e.preventDefault());
+    video.addEventListener('mousemove', e => {
+      if (document.pointerLockElement === video) {
+        if (e.movementX !== 0 || e.movementY !== 0) sendMouseRel(e.movementX, e.movementY);
+      } else if ($('mouseMode').value === 'abs' && ws && ws.readyState === WebSocket.OPEN) {
+        const rect = video.getBoundingClientRect();
+        const vw = video.videoWidth || rect.width, vh = video.videoHeight || rect.height;
+        const scale = Math.min(rect.width / vw, rect.height / vh);
+        const rw = vw * scale, rh = vh * scale;
+        const ox = rect.left + (rect.width - rw) / 2, oy = rect.top + (rect.height - rh) / 2;
+        const nx = (e.clientX - ox) / rw, ny = (e.clientY - oy) / rh;
+        if (nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1) sendMouseAbs(nx, ny);
+      }
+    });
+    video.addEventListener('mousedown', e => {
+      if (document.pointerLockElement === video || $('mouseMode').value === 'abs') {
+        e.preventDefault(); sendMouseBtn(e.button, true);
+      }
+    });
+    window.addEventListener('mouseup', e => {
+      if (document.pointerLockElement === video || $('mouseMode').value === 'abs') sendMouseBtn(e.button, false);
+    });
+    video.addEventListener('wheel', e => {
+      if (document.pointerLockElement === video || $('mouseMode').value === 'abs') {
+        e.preventDefault(); sendWheel(e.deltaY);
+      }
+    }, { passive: false });
+
+    // Hardware ScanCode Keyboard Capture
+    window.addEventListener('keydown', e => {
+      if (document.pointerLockElement === video || $('mouseMode').value === 'abs') {
+        if (e.code === 'Escape' && document.pointerLockElement === video) return; // let browser unlock pointer
+        e.preventDefault();
+        if (!e.repeat) sendKey(e.code, true);
+      }
+    });
+    window.addEventListener('keyup', e => {
+      if (document.pointerLockElement === video || $('mouseMode').value === 'abs') {
+        e.preventDefault();
+        sendKey(e.code, false);
+      }
+    });
+  </script>
+</body>
+</html>

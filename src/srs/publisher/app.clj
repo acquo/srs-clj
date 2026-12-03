@@ -6,6 +6,8 @@
      2. Local .flv file or live HTTP(S)-FLV -> RTMP relay (zero re-encoding):
         clojure -M:publish --source sample.flv --loop --url rtmp://127.0.0.1:19350/live/vod"
   (:require [clojure.string :as str]
+            [srs.gaming.win-input :as win-input]
+            [srs.gaming.ws-server :as gaming-ws]
             [srs.moq.client :as moq-client]
             [srs.player.mf-decoder :as mf]
             [srs.publisher.dbr :as dbr]
@@ -38,6 +40,7 @@
               :dbr?          true
               :dbr-mode      :hybrid
               :zero-copy?    false
+              :gaming-port   nil
               :nrepl-port    17889
               :throttle-kbps nil
               :loop?         false
@@ -53,11 +56,14 @@
           "--height"        (recur (assoc cfg :height (parse-long (first more))) (rest more))
           "--fps"           (recur (assoc cfg :fps (parse-long (first more))) (rest more))
           "--bitrate"       (recur (assoc cfg :bitrate (parse-long (first more))) (rest more))
+          "--bitrate-kbps"  (recur (assoc cfg :bitrate (* 1000 (parse-long (first more)))) (rest more))
           "--min-bitrate"   (recur (assoc cfg :min-bitrate (parse-long (first more))) (rest more))
           "--dbr"           (let [m (keyword (first more))]
                               (recur (assoc cfg :dbr-mode m :dbr? (not= m :off)) (rest more)))
           "--zero-copy"     (recur (assoc cfg :zero-copy? true) more)
           "--nvenc"         (recur (assoc cfg :zero-copy? true) more)
+          "--cloud-gaming"  (recur (assoc cfg :zero-copy? true :gaming-port (or (:gaming-port cfg) 19900)) more)
+          "--gaming-port"   (recur (assoc cfg :gaming-port (parse-long (first more))) (rest more))
           "--nrepl-port"    (recur (assoc cfg :nrepl-port (parse-long (first more))) (rest more))
           "--throttle-kbps" (recur (assoc cfg :throttle-kbps (parse-long (first more))) (rest more))
           "--no-dbr"        (recur (assoc cfg :dbr? false :dbr-mode :off) more)
@@ -68,7 +74,7 @@
 (defn publish-screen!
   "Capture Windows desktop via GDI, encode to H.264 via Media Foundation MFT, and publish over RTMP
    using a decoupled Async Whole-GOP Sender + DBR (Logarithmic Descend / Ladder Ascend) + Force-IDR."
-  [{:keys [url width height fps bitrate min-bitrate dbr? dbr-mode zero-copy? nrepl-port throttle-kbps max-frames] :as cfg} running?]
+  [{:keys [url width height fps bitrate min-bitrate dbr? dbr-mode zero-copy? gaming-port nrepl-port throttle-kbps max-frames] :as cfg} running?]
   (let [w-l       (long width)
         h-l       (long height)
         fps-l     (long fps)
@@ -131,6 +137,21 @@
                                               (println "[Whole-GOP] Dropped stale GOP -> forced fresh IDR keyframe (0 artifacts)"))})
             _        (pub-repl/attach! {:dbr-atom dbr-atom :async-tx async-tx :encoder encoder
                                         :config cfg :throttle-proxy t-proxy})
+            gaming-srv (when (and gaming-port (pos? (long gaming-port)))
+                         (let [inj (win-input/create-injector arena)
+                               srv (gaming-ws/start-server!
+                                    gaming-port
+                                    {:on-input   (fn [ev] (win-input/inject-event! inj ev))
+                                     :on-idr     (fn []
+                                                   (force-k!)
+                                                   (println "[CloudGaming] Client requested Instant Force-IDR!"))
+                                     :on-bitrate (fn [kbps]
+                                                   (let [bps (* (long kbps) 1000)]
+                                                     (when (set-br! bps)
+                                                       (println (format "[CloudGaming] Client set live bitrate -> %d kbps" (long kbps))))))})]
+                           (println (format "[CloudGaming] Moonlight-style Input/Control WS on ws://0.0.0.0:%d -> open http://127.0.0.1:19850/play.html"
+                                            (:port srv)))
+                           srv))
             sent-seq (volatile! false)
             last-log (volatile! (System/currentTimeMillis))
             start-ns (System/nanoTime)]
@@ -244,6 +265,7 @@
              :descends      (:descend-count @dbr-atom)
              :ascends       (:ascend-count @dbr-atom)})
           (finally
+            (when gaming-srv ((:stop! gaming-srv)))
             (pub-repl/detach!)
             (pub-repl/stop-nrepl! nrepl-srv)
             (sender/stop! async-tx)
