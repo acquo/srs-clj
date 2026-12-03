@@ -12,6 +12,7 @@
             [srs.publisher.dbr :as dbr]
             [srs.publisher.mf-encoder :as enc]
             [srs.publisher.mf-hw-encoder :as hw-enc]
+            [srs.publisher.nvenc :as nvenc]
             [srs.publisher.sender :as sender]
             [srs.publisher.throttle-proxy :as proxy]))
 
@@ -139,22 +140,24 @@
     (let [b   (long bps)
           old (long (:current-bitrate @dbr-atom))
           ok? (cond
-                (nil? encoder)     true
-                (:dxgi-mgr encoder) (hw-enc/set-bitrate! encoder b)
-                :else              (enc/set-bitrate! encoder b))]
+                (nil? encoder)                true
+                (= :nvenc (:backend encoder)) (nvenc/set-bitrate! encoder b)
+                (:dxgi-mgr encoder)           (hw-enc/set-bitrate! encoder b)
+                :else                         (enc/set-bitrate! encoder b))]
       (swap! dbr-atom assoc :current-bitrate b :last-change-ms (System/currentTimeMillis))
       (record-event! {:type :nrepl-bitrate :from (quot old 1000) :to (quot b 1000) :applied ok?})
       {:ok ok? :prev-kbps (quot old 1000) :target-kbps (quot b 1000)})
     {:ok false :error :no-active-publisher}))
 
 (defn force-keyframe!
-  "Immediately trigger an IDR keyframe on the live H.264 encoder via ICodecAPI."
+  "Immediately trigger an IDR keyframe on the live H.264 encoder via ICodecAPI or NVENC."
   []
   (if-let [{:keys [encoder]} @live-session]
     (let [ok? (cond
-                (nil? encoder)     true
-                (:dxgi-mgr encoder) (hw-enc/force-keyframe! encoder)
-                :else              (enc/force-keyframe! encoder))]
+                (nil? encoder)                true
+                (= :nvenc (:backend encoder)) (nvenc/force-keyframe! encoder)
+                (:dxgi-mgr encoder)           (hw-enc/force-keyframe! encoder)
+                :else                         (enc/force-keyframe! encoder))]
       (record-event! {:type :nrepl-force-idr :applied ok?})
       {:ok ok?})
     {:ok false :error :no-active-publisher}))

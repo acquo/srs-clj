@@ -5,6 +5,7 @@
             [srs.publisher.dxgi-capture :as dxgi]
             [srs.publisher.mf-encoder :as enc]
             [srs.publisher.mf-hw-encoder :as hw-enc]
+            [srs.publisher.nvenc :as nvenc]
             [srs.publisher.repl :as pub-repl]
             [srs.publisher.sender :as sender]
             [srs.publisher.throttle-proxy :as proxy])
@@ -195,3 +196,31 @@
             (hw-enc/destroy-hw-h264-encoder! hw)
             (dxgi/destroy-gpu-pipeline! gpu-pipe)
             (mf/shutdown-mf! mf-ctx)))))))
+
+(deftest direct-nvenc-api-zero-copy-test
+  (testing "Direct nvEncodeAPI64.dll (P4 + ULTRA_LOW_LATENCY) GPU-to-GPU Zero-Copy H.264 + live nvEncReconfigureEncoder + Force-IDR"
+    (with-open [arena (Arena/ofShared)]
+      (let [gpu-pipe (dxgi/create-gpu-pipeline! arena {:src-w 640 :src-h 360 :out-w 640 :out-h 360 :fps 30 :enable-dupl? false})
+            nv       (nvenc/create-nvenc-encoder! arena (:device gpu-pipe) (:nv12-tex gpu-pipe) 640 360 30 2000000)]
+        (try
+          (let [t0   (System/nanoTime)
+                aus  (loop [i 0 acc []]
+                       (if (>= i 10)
+                         acc
+                         (do
+                           (when (= i 5)
+                             (is (true? (nvenc/set-bitrate! nv 1000000)))
+                             (is (true? (nvenc/force-keyframe! nv))))
+                           (dxgi/capture-gpu-nv12! gpu-pipe 0)
+                           (recur (inc i) (into acc (nvenc/encode-registered-frame! nv (* i 33)))))))
+                ms   (/ (- (System/nanoTime) t0) 1e6)
+                flvs (mapv enc/annex-b->flv-avc aus)]
+            (println (format "[Direct NVENC] Encoded %d frames (Zero-Copy VRAM) in %.2f ms (%.2f ms/frame!)"
+                             (count aus) ms (/ ms (max 1 (count aus)))))
+            (is (= 10 (count aus)))
+            (is (some :seq-hdr flvs))
+            ;; Frame 0 (initial IDR) + Frame 5 (forced IDR) = at least 2 keyframes!
+            (is (>= (count (filter :keyframe? flvs)) 2)))
+          (finally
+            (nvenc/destroy-nvenc-encoder! nv)
+            (dxgi/destroy-gpu-pipeline! gpu-pipe)))))))

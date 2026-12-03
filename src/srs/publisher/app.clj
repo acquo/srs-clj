@@ -13,6 +13,7 @@
             [srs.publisher.flv-relay :as flv-relay]
             [srs.publisher.mf-encoder :as enc]
             [srs.publisher.mf-hw-encoder :as hw-enc]
+            [srs.publisher.nvenc :as nvenc]
             [srs.publisher.repl :as pub-repl]
             [srs.publisher.screen :as screen]
             [srs.publisher.sender :as sender]
@@ -56,6 +57,7 @@
           "--dbr"           (let [m (keyword (first more))]
                               (recur (assoc cfg :dbr-mode m :dbr? (not= m :off)) (rest more)))
           "--zero-copy"     (recur (assoc cfg :zero-copy? true) more)
+          "--nvenc"         (recur (assoc cfg :zero-copy? true) more)
           "--nrepl-port"    (recur (assoc cfg :nrepl-port (parse-long (first more))) (rest more))
           "--throttle-kbps" (recur (assoc cfg :throttle-kbps (parse-long (first more))) (rest more))
           "--no-dbr"        (recur (assoc cfg :dbr? false :dbr-mode :off) more)
@@ -98,10 +100,20 @@
             capturer (when-not zero-copy?
                        (screen/create-screen-capturer! arena w-l h-l))
             encoder  (if zero-copy?
-                       (hw-enc/create-hw-h264-encoder! mf-ctx (:device gpu-pipe) w-l h-l fps-l br-l)
+                       (try
+                         (nvenc/create-nvenc-encoder! arena (:device gpu-pipe) (:nv12-tex gpu-pipe) w-l h-l fps-l br-l)
+                         (catch Exception _
+                           (hw-enc/create-hw-h264-encoder! mf-ctx (:device gpu-pipe) w-l h-l fps-l br-l)))
                        (enc/create-h264-encoder! mf-ctx w-l h-l fps-l br-l))
-            set-br!  (fn [b] (if zero-copy? (hw-enc/set-bitrate! encoder b) (enc/set-bitrate! encoder b)))
-            force-k! (fn [] (if zero-copy? (hw-enc/force-keyframe! encoder) (enc/force-keyframe! encoder)))
+            nvenc?   (= :nvenc (:backend encoder))
+            set-br!  (fn [b] (cond
+                               nvenc?     (nvenc/set-bitrate! encoder b)
+                               zero-copy? (hw-enc/set-bitrate! encoder b)
+                               :else      (enc/set-bitrate! encoder b)))
+            force-k! (fn [] (cond
+                              nvenc?     (nvenc/force-keyframe! encoder)
+                              zero-copy? (hw-enc/force-keyframe! encoder)
+                              :else      (enc/force-keyframe! encoder)))
             dbr-atom (atom (dbr/create-controller {:strategy            strat
                                                    :min-bitrate         min-br-l
                                                    :max-bitrate         br-l
@@ -128,9 +140,10 @@
                       " -> Output: " w-l "x" h-l "@" fps-l "fps"
                       " (" (quot min-br-l 1000) "~" (quot br-l 1000) " kbps"
                       (when dbr? (str ", DBR=" (name strat) "+WholeGOP+ForceIDR"))
-                      (if zero-copy?
-                        ", GPU-to-GPU Zero-Copy DXGI+D3D11+HW-H264!"
-                        ", GDI+MediaFoundation H.264")
+                      (cond
+                        nvenc?     ", Direct NVENC (nvEncodeAPI64.dll) GPU-to-GPU Zero-Copy!"
+                        zero-copy? ", GPU-to-GPU Zero-Copy DXGI+D3D11+HW-H264!"
+                        :else      ", GDI+MediaFoundation H.264")
                       ", Zero-FFmpeg)"))
         (when (and (not is-srt?) (not is-moq?))
           (rtmp/send-metadata! client
@@ -148,9 +161,16 @@
                           (and max-frames (>= encoded (long max-frames))))
                     encoded
                     (let [target-ms (* idx frame-ms)
-                          aus       (if zero-copy?
+                          aus       (cond
+                                      nvenc?
+                                      (do (dxgi/capture-gpu-nv12! gpu-pipe 16)
+                                          (nvenc/encode-registered-frame! encoder target-ms))
+
+                                      zero-copy?
                                       (let [nv12-tex (dxgi/capture-gpu-nv12! gpu-pipe 16)]
                                         (hw-enc/encode-gpu-texture! encoder nv12-tex target-ms))
+
+                                      :else
                                       (let [nv12 (screen/capture-nv12! capturer)]
                                         (enc/encode-nv12-frame! encoder nv12 target-ms)))
                           new-enc
@@ -227,11 +247,13 @@
             (pub-repl/detach!)
             (pub-repl/stop-nrepl! nrepl-srv)
             (sender/stop! async-tx)
-            (if zero-copy?
-              (do (hw-enc/destroy-hw-h264-encoder! encoder)
-                  (dxgi/destroy-gpu-pipeline! gpu-pipe))
-              (do (enc/destroy-h264-encoder! encoder)
-                  (screen/destroy-screen-capturer! capturer)))
+            (cond
+              nvenc?     (do (nvenc/destroy-nvenc-encoder! encoder)
+                             (dxgi/destroy-gpu-pipeline! gpu-pipe))
+              zero-copy? (do (hw-enc/destroy-hw-h264-encoder! encoder)
+                             (dxgi/destroy-gpu-pipeline! gpu-pipe))
+              :else      (do (enc/destroy-h264-encoder! encoder)
+                             (screen/destroy-screen-capturer! capturer)))
             (mf/shutdown-mf! mf-ctx)
             ((:close! client))
             (when t-proxy ((:stop! t-proxy)))))))))
