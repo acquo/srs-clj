@@ -3,6 +3,7 @@
             [srs.player.mf-decoder :as mf]
             [srs.publisher.dbr :as dbr]
             [srs.publisher.mf-encoder :as enc]
+            [srs.publisher.repl :as pub-repl]
             [srs.publisher.sender :as sender]
             [srs.publisher.throttle-proxy :as proxy])
   (:import [java.lang.foreign Arena]))
@@ -141,3 +142,30 @@
         (is (= 400000 @(:bps-atom p)))
         (finally
           ((:stop! p)))))))
+
+(deftest nrepl-live-abr-control-plane-test
+  (testing "Multi-strategy ABR + live nREPL status, set-strategy!, tune!, and set-bitrate!"
+    (let [dbr-atom (atom (dbr/create-controller {:strategy :hybrid :min-bitrate 400000 :max-bitrate 2000000}))]
+      (pub-repl/attach! {:dbr-atom dbr-atom :async-tx nil :encoder nil :config {:url "rtmp://127.0.0.1:19350/live/test"}})
+      (try
+        (is (= :hybrid (:strategy (pub-repl/status))))
+        (is (= 2000 (:target-kbps (pub-repl/status))))
+        ;; Hot-swap to :aimd and step congestion -> 2000k * 0.65 = 1300k
+        (is (= {:ok true :prev-strategy :hybrid :strategy :aimd} (pub-repl/set-strategy! :aimd)))
+        (let [r (dbr/step @dbr-atom 0 {:congested? true})]
+          (reset! dbr-atom (:state r))
+          (is (= :descend (:action r)))
+          (is (= 1300000 (:bitrate r))))
+        ;; Hot-swap to :ladder -> cuts 2/3 (1300k / 3 = 433k)
+        (pub-repl/set-strategy! :ladder)
+        (let [r (dbr/step @dbr-atom 5000 {:congested? true})]
+          (reset! dbr-atom (:state r))
+          (is (= :descend (:action r)))
+          (is (= 433333 (:bitrate r))))
+        ;; Manual bitrate override & tune
+        (is (= {:ok true :prev-kbps 433 :target-kbps 1100} (pub-repl/set-bitrate! 1100000)))
+        (is (= 1100 (:target-kbps (pub-repl/status))))
+        (is (true? (:ok (pub-repl/tune! {:descend-cooldown-ms 1500}))))
+        (is (= 1500 (:descend-cooldown-ms (pub-repl/abr))))
+        (finally
+          (pub-repl/detach!))))))

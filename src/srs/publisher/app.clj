@@ -9,8 +9,10 @@
             [srs.publisher.dbr :as dbr]
             [srs.publisher.flv-relay :as flv-relay]
             [srs.publisher.mf-encoder :as enc]
+            [srs.publisher.repl :as pub-repl]
             [srs.publisher.screen :as screen]
             [srs.publisher.sender :as sender]
+            [srs.publisher.throttle-proxy :as throttle-proxy]
             [srs.rtmp.client :as rtmp]
             [srs.rtmp.protocol :as proto])
   (:import [java.lang.foreign Arena])
@@ -27,42 +29,62 @@
               :fps         30
               :bitrate     2000000
               :min-bitrate 400000
-              :dbr?        true
-              :loop?       false
-              :max-frames  nil}
+              :dbr?          true
+              :dbr-mode      :hybrid
+              :nrepl-port    17889
+              :throttle-kbps nil
+              :loop?         false
+              :max-frames    nil}
          xs  args]
     (if (empty? xs)
       cfg
       (let [[flag & more] xs]
         (case flag
-          "--source"      (recur (assoc cfg :source (first more)) (rest more))
-          "--url"         (recur (assoc cfg :url (first more)) (rest more))
-          "--width"       (recur (assoc cfg :width (parse-long (first more))) (rest more))
-          "--height"      (recur (assoc cfg :height (parse-long (first more))) (rest more))
-          "--fps"         (recur (assoc cfg :fps (parse-long (first more))) (rest more))
-          "--bitrate"     (recur (assoc cfg :bitrate (parse-long (first more))) (rest more))
-          "--min-bitrate" (recur (assoc cfg :min-bitrate (parse-long (first more))) (rest more))
-          "--no-dbr"      (recur (assoc cfg :dbr? false) more)
-          "--loop"        (recur (assoc cfg :loop? true) more)
-          "--max-frames"  (recur (assoc cfg :max-frames (parse-long (first more))) (rest more))
+          "--source"        (recur (assoc cfg :source (first more)) (rest more))
+          "--url"           (recur (assoc cfg :url (first more)) (rest more))
+          "--width"         (recur (assoc cfg :width (parse-long (first more))) (rest more))
+          "--height"        (recur (assoc cfg :height (parse-long (first more))) (rest more))
+          "--fps"           (recur (assoc cfg :fps (parse-long (first more))) (rest more))
+          "--bitrate"       (recur (assoc cfg :bitrate (parse-long (first more))) (rest more))
+          "--min-bitrate"   (recur (assoc cfg :min-bitrate (parse-long (first more))) (rest more))
+          "--dbr"           (let [m (keyword (first more))]
+                              (recur (assoc cfg :dbr-mode m :dbr? (not= m :off)) (rest more)))
+          "--nrepl-port"    (recur (assoc cfg :nrepl-port (parse-long (first more))) (rest more))
+          "--throttle-kbps" (recur (assoc cfg :throttle-kbps (parse-long (first more))) (rest more))
+          "--no-dbr"        (recur (assoc cfg :dbr? false :dbr-mode :off) more)
+          "--loop"          (recur (assoc cfg :loop? true) more)
+          "--max-frames"    (recur (assoc cfg :max-frames (parse-long (first more))) (rest more))
           (recur cfg more))))))
 
 (defn publish-screen!
   "Capture Windows desktop via GDI, encode to H.264 via Media Foundation MFT, and publish over RTMP
    using a decoupled Async Whole-GOP Sender + DBR (Logarithmic Descend / Ladder Ascend) + Force-IDR."
-  [{:keys [url width height fps bitrate min-bitrate dbr? max-frames]} running?]
-  (let [w-l      (long width)
-        h-l      (long height)
-        fps-l    (long fps)
-        br-l     (long bitrate)
-        min-br-l (long min-bitrate)
-        frame-ms (quot 1000 (max 1 fps-l))
-        client   (rtmp/connect-publish! url)]
-    (with-open [arena (Arena/ofConfined)]
+  [{:keys [url width height fps bitrate min-bitrate dbr? dbr-mode nrepl-port throttle-kbps max-frames] :as cfg} running?]
+  (let [w-l       (long width)
+        h-l       (long height)
+        fps-l     (long fps)
+        br-l      (long bitrate)
+        min-br-l  (long min-bitrate)
+        strat     (if dbr? (or dbr-mode :hybrid) :off)
+        frame-ms  (quot 1000 (max 1 fps-l))
+        nrepl-srv (pub-repl/start-nrepl! nrepl-port)
+        t-proxy   (when (and throttle-kbps (pos? (long throttle-kbps)))
+                    (let [u (rtmp/parse-rtmp-url url)
+                          p (throttle-proxy/start-proxy! 0 (:host u) (:port u) (* (long throttle-kbps) 1000))]
+                      (println (format "[THROTTLE] Built-in TCP weak-network proxy active (initial=%d kbps; tune via nREPL (srs.publisher.repl/throttle! bps))"
+                                       (long throttle-kbps)))
+                      p))
+        conn-url  (if t-proxy
+                    (let [u (rtmp/parse-rtmp-url url)]
+                      (str "rtmp://127.0.0.1:" (:port t-proxy) "/" (:app u) "/" (:stream-key u)))
+                    url)
+        client    (rtmp/connect-publish! conn-url)]
+    (with-open [arena (Arena/ofShared)]
       (let [mf-ctx   (mf/init-mf! arena)
             capturer (screen/create-screen-capturer! arena w-l h-l)
             encoder  (enc/create-h264-encoder! mf-ctx w-l h-l fps-l br-l)
-            dbr-atom (atom (dbr/create-controller {:min-bitrate         min-br-l
+            dbr-atom (atom (dbr/create-controller {:strategy            strat
+                                                   :min-bitrate         min-br-l
                                                    :max-bitrate         br-l
                                                    :descend-cooldown-ms 2000
                                                    :ascend-interval-ms  4000}))
@@ -74,7 +96,10 @@
                        :congestion-send-ms  100
                        :on-need-keyframe!   (fn []
                                               (enc/force-keyframe! encoder)
+                                              (pub-repl/record-event! {:type :whole-gop-drop})
                                               (println "[Whole-GOP] Dropped stale GOP -> forced fresh IDR keyframe (0 artifacts)"))})
+            _        (pub-repl/attach! {:dbr-atom dbr-atom :async-tx async-tx :encoder encoder
+                                        :config cfg :throttle-proxy t-proxy})
             sent-seq (volatile! false)
             last-log (volatile! (System/currentTimeMillis))
             start-ns (System/nanoTime)]
@@ -125,7 +150,7 @@
                           now-ms    (System/currentTimeMillis)
                           tel       (sender/telemetry async-tx)]
                       ;; Dynamic Bitrate decision driven by real async send queue telemetry
-                      (when (and dbr? (pos? (count aus)))
+                      (when (pos? (count aus))
                         (let [{:keys [state action bitrate prev-bitrate]}
                               (dbr/step @dbr-atom now-ms {:congested? (:congested? tel)
                                                           :send-ms    (:last-send-ms tel)})]
@@ -134,14 +159,20 @@
                             (let [ok? (enc/set-bitrate! encoder bitrate)]
                               (when (= action :descend)
                                 (enc/force-keyframe! encoder))
-                              (println (format "[DBR] %s: %d kbps -> %d kbps (q=%d/%dms, tx=%d kbps, dropGOP=%d, applied=%s)"
-                                               (if (= action :descend) "Logarithmic descend" "Ladder ascend")
+                              (pub-repl/record-event! {:type     action
+                                                       :strategy (:strategy state)
+                                                       :from     (quot prev-bitrate 1000)
+                                                       :to       (quot bitrate 1000)})
+                              (println (format "[DBR:%s] %s: %d kbps -> %d kbps (q=%d/%dms, tx=%d kbps, dropGOP=%d, applied=%s)"
+                                               (name (:strategy state))
+                                               (if (= action :descend) "Descend" "Ascend")
                                                (quot prev-bitrate 1000) (quot bitrate 1000)
                                                (:queue-frames tel) (:queue-age-ms tel)
                                                (:tx-kbps tel) (:dropped-gops tel) ok?))))))
                       (when (>= (- now-ms ^long @last-log) 2000)
                         (vreset! last-log now-ms)
-                        (println (format "[STAT] target=%d kbps | tx=%d kbps | q=%df (%dms) | sent=%d | dropGOP=%d"
+                        (println (format "[STAT:%s] target=%d kbps | tx=%d kbps | q=%df (%dms) | sent=%d | dropGOP=%d"
+                                         (name (:strategy @dbr-atom))
                                          (quot (long (:current-bitrate @dbr-atom)) 1000)
                                          (:tx-kbps tel) (:queue-frames tel) (:queue-age-ms tel)
                                          (:sent-frames tel) (:dropped-gops tel))))
@@ -166,11 +197,14 @@
              :descends      (:descend-count @dbr-atom)
              :ascends       (:ascend-count @dbr-atom)})
           (finally
+            (pub-repl/detach!)
+            (pub-repl/stop-nrepl! nrepl-srv)
             (sender/stop! async-tx)
             (enc/destroy-h264-encoder! encoder)
             (screen/destroy-screen-capturer! capturer)
             (mf/shutdown-mf! mf-ctx)
-            ((:close! client))))))))
+            ((:close! client))
+            (when t-proxy ((:stop! t-proxy)))))))))
 
 (defn run-publisher!
   [{:keys [source url loop? max-frames] :as cfg}]

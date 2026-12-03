@@ -62,11 +62,13 @@
     buf))
 
 (defn write-flv-header!
-  ^long [^OutputStream out]
-  (let [^bytes hdr (flv-header-bytes true true)]
-    (.write out hdr)
-    (.flush out)
-    (alength hdr)))
+  ^long
+  ([^OutputStream out] (write-flv-header! out true true))
+  ([^OutputStream out has-video? has-audio?]
+   (let [^bytes hdr (flv-header-bytes has-video? has-audio?)]
+     (.write out hdr)
+     (.flush out)
+     (alength hdr))))
 
 (defn write-flv-tag!
   ^long [^OutputStream out ^long tag-type ^long timestamp ^bytes payload]

@@ -100,7 +100,12 @@
       (do
         (hub/unregister-client! hub client-id)
         (send-text! exchange 403 "Forbidden: rejected by on_play webhook\n"))
-      (let [{:keys [^LinkedBlockingQueue queue]} (hub/subscribe! hub sinfo client-id)
+      (let [{:keys [stream ^LinkedBlockingQueue queue]} (hub/subscribe! hub sinfo client-id)
+            gc        @(:gop-cache stream)
+            has-vid?  (or (some? (:video-seq-hdr gc)) (nil? (:audio-seq-hdr gc)))
+            has-aud?  (if (and (nil? (:video-seq-hdr gc)) (nil? (:audio-seq-hdr gc)))
+                        true
+                        (some? (:audio-seq-hdr gc)))
             headers   (.getResponseHeaders exchange)
             base-ts   (volatile! nil)
             sent-vol  (volatile! 0)]
@@ -114,7 +119,7 @@
           (.set headers "Access-Control-Allow-Origin" "*")
           (.sendResponseHeaders exchange 200 0)
           (with-open [^OutputStream os (.getResponseBody exchange)]
-            (vswap! sent-vol + (muxer/write-flv-header! os))
+            (vswap! sent-vol + (muxer/write-flv-header! os has-vid? has-aud?))
             (hub/update-client! hub client-id {:bytes-out @sent-vol})
             (loop []
               (let [pkt (.poll queue 500 TimeUnit/MILLISECONDS)]
