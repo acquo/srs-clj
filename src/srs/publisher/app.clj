@@ -9,8 +9,10 @@
             [srs.moq.client :as moq-client]
             [srs.player.mf-decoder :as mf]
             [srs.publisher.dbr :as dbr]
+            [srs.publisher.dxgi-capture :as dxgi]
             [srs.publisher.flv-relay :as flv-relay]
             [srs.publisher.mf-encoder :as enc]
+            [srs.publisher.mf-hw-encoder :as hw-enc]
             [srs.publisher.repl :as pub-repl]
             [srs.publisher.screen :as screen]
             [srs.publisher.sender :as sender]
@@ -34,6 +36,7 @@
               :min-bitrate 400000
               :dbr?          true
               :dbr-mode      :hybrid
+              :zero-copy?    false
               :nrepl-port    17889
               :throttle-kbps nil
               :loop?         false
@@ -52,6 +55,7 @@
           "--min-bitrate"   (recur (assoc cfg :min-bitrate (parse-long (first more))) (rest more))
           "--dbr"           (let [m (keyword (first more))]
                               (recur (assoc cfg :dbr-mode m :dbr? (not= m :off)) (rest more)))
+          "--zero-copy"     (recur (assoc cfg :zero-copy? true) more)
           "--nrepl-port"    (recur (assoc cfg :nrepl-port (parse-long (first more))) (rest more))
           "--throttle-kbps" (recur (assoc cfg :throttle-kbps (parse-long (first more))) (rest more))
           "--no-dbr"        (recur (assoc cfg :dbr? false :dbr-mode :off) more)
@@ -62,7 +66,7 @@
 (defn publish-screen!
   "Capture Windows desktop via GDI, encode to H.264 via Media Foundation MFT, and publish over RTMP
    using a decoupled Async Whole-GOP Sender + DBR (Logarithmic Descend / Ladder Ascend) + Force-IDR."
-  [{:keys [url width height fps bitrate min-bitrate dbr? dbr-mode nrepl-port throttle-kbps max-frames] :as cfg} running?]
+  [{:keys [url width height fps bitrate min-bitrate dbr? dbr-mode zero-copy? nrepl-port throttle-kbps max-frames] :as cfg} running?]
   (let [w-l       (long width)
         h-l       (long height)
         fps-l     (long fps)
@@ -89,8 +93,15 @@
                     :else   (rtmp/connect-publish! conn-url))]
     (with-open [arena (Arena/ofShared)]
       (let [mf-ctx   (mf/init-mf! arena)
-            capturer (screen/create-screen-capturer! arena w-l h-l)
-            encoder  (enc/create-h264-encoder! mf-ctx w-l h-l fps-l br-l)
+            gpu-pipe (when zero-copy?
+                       (dxgi/create-gpu-pipeline! arena {:out-w w-l :out-h h-l :fps fps-l :enable-dupl? true}))
+            capturer (when-not zero-copy?
+                       (screen/create-screen-capturer! arena w-l h-l))
+            encoder  (if zero-copy?
+                       (hw-enc/create-hw-h264-encoder! mf-ctx (:device gpu-pipe) w-l h-l fps-l br-l)
+                       (enc/create-h264-encoder! mf-ctx w-l h-l fps-l br-l))
+            set-br!  (fn [b] (if zero-copy? (hw-enc/set-bitrate! encoder b) (enc/set-bitrate! encoder b)))
+            force-k! (fn [] (if zero-copy? (hw-enc/force-keyframe! encoder) (enc/force-keyframe! encoder)))
             dbr-atom (atom (dbr/create-controller {:strategy            strat
                                                    :min-bitrate         min-br-l
                                                    :max-bitrate         br-l
@@ -103,7 +114,7 @@
                        :congestion-queue-ms 300
                        :congestion-send-ms  100
                        :on-need-keyframe!   (fn []
-                                              (enc/force-keyframe! encoder)
+                                              (force-k!)
                                               (pub-repl/record-event! {:type :whole-gop-drop})
                                               (println "[Whole-GOP] Dropped stale GOP -> forced fresh IDR keyframe (0 artifacts)"))})
             _        (pub-repl/attach! {:dbr-atom dbr-atom :async-tx async-tx :encoder encoder
@@ -111,12 +122,16 @@
             sent-seq (volatile! false)
             last-log (volatile! (System/currentTimeMillis))
             start-ns (System/nanoTime)]
-        (println (str "RTMP Screen Publisher started -> " url))
-        (println (str "  Desktop: " (:src-w capturer) "x" (:src-h capturer)
+        (println (str "Screen Publisher started -> " url))
+        (println (str "  Desktop: " (if zero-copy? (:src-w gpu-pipe) (:src-w capturer))
+                      "x" (if zero-copy? (:src-h gpu-pipe) (:src-h capturer))
                       " -> Output: " w-l "x" h-l "@" fps-l "fps"
                       " (" (quot min-br-l 1000) "~" (quot br-l 1000) " kbps"
-                      (when dbr? ", DBR=LogDescend+LadderAscend+WholeGOP+ForceIDR")
-                      ", MediaFoundation H.264, Zero-FFmpeg)"))
+                      (when dbr? (str ", DBR=" (name strat) "+WholeGOP+ForceIDR"))
+                      (if zero-copy?
+                        ", GPU-to-GPU Zero-Copy DXGI+D3D11+HW-H264!"
+                        ", GDI+MediaFoundation H.264")
+                      ", Zero-FFmpeg)"))
         (when (and (not is-srt?) (not is-moq?))
           (rtmp/send-metadata! client
                                {"width"         (double w-l)
@@ -133,8 +148,11 @@
                           (and max-frames (>= encoded (long max-frames))))
                     encoded
                     (let [target-ms (* idx frame-ms)
-                          nv12      (screen/capture-nv12! capturer)
-                          aus       (enc/encode-nv12-frame! encoder nv12 target-ms)
+                          aus       (if zero-copy?
+                                      (let [nv12-tex (dxgi/capture-gpu-nv12! gpu-pipe 16)]
+                                        (hw-enc/encode-gpu-texture! encoder nv12-tex target-ms))
+                                      (let [nv12 (screen/capture-nv12! capturer)]
+                                        (enc/encode-nv12-frame! encoder nv12 target-ms)))
                           new-enc
                           (reduce
                            (fn [acc ^bytes annex-b]
@@ -165,9 +183,9 @@
                                                           :send-ms    (:last-send-ms tel)})]
                           (reset! dbr-atom state)
                           (when (not= action :hold)
-                            (let [ok? (enc/set-bitrate! encoder bitrate)]
+                            (let [ok? (set-br! bitrate)]
                               (when (= action :descend)
-                                (enc/force-keyframe! encoder))
+                                (force-k!))
                               (pub-repl/record-event! {:type     action
                                                        :strategy (:strategy state)
                                                        :from     (quot prev-bitrate 1000)
@@ -209,8 +227,11 @@
             (pub-repl/detach!)
             (pub-repl/stop-nrepl! nrepl-srv)
             (sender/stop! async-tx)
-            (enc/destroy-h264-encoder! encoder)
-            (screen/destroy-screen-capturer! capturer)
+            (if zero-copy?
+              (do (hw-enc/destroy-hw-h264-encoder! encoder)
+                  (dxgi/destroy-gpu-pipeline! gpu-pipe))
+              (do (enc/destroy-h264-encoder! encoder)
+                  (screen/destroy-screen-capturer! capturer)))
             (mf/shutdown-mf! mf-ctx)
             ((:close! client))
             (when t-proxy ((:stop! t-proxy)))))))))

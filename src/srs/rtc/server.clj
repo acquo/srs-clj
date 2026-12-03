@@ -187,19 +187,22 @@
                                               (fn [^bytes out]
                                                 (send-udp! sock peer-addr peer-port out)))]
                                 (when (map? keys-map)
-                                  (reset! (:inbound-srtp sess) (:inbound-srtp keys-map))
-                                  (reset! (:outbound-srtp sess) (:outbound-srtp keys-map))
                                   (if (= :play (:mode sess))
                                     (do
+                                      (reset! (:inbound-srtp sess) (:inbound-srtp keys-map))
+                                      (reset! (:outbound-srtp sess) (:outbound-srtp keys-map))
                                       (println (format "[WebRTC] WHEP player DTLS-SRTP ready: %s (%s)"
                                                        (get-in sess [:sinfo :stream-key]) pkey))
                                       (start-whep-sender! sock hub sess))
                                     (do
+                                      ;; Claim hub stream BEFORE enabling inbound SRTP so first IDR + SPS/PPS is never missed!
                                       (hub/publish-start! hub (:sinfo sess) (:client-id sess))
                                       (hub/update-client! hub (:client-id sess)
                                                           {:type   "rtc-publish"
                                                            :app    (get-in sess [:sinfo :app])
                                                            :stream (get-in sess [:sinfo :name])})
+                                      (reset! (:inbound-srtp sess) (:inbound-srtp keys-map))
+                                      (reset! (:outbound-srtp sess) (:outbound-srtp keys-map))
                                       (println (format "[WebRTC] WHIP publisher DTLS-SRTP ready: %s (%s)"
                                                        (get-in sess [:sinfo :stream-key]) pkey))))))
                               (catch Exception e

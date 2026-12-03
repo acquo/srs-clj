@@ -2,7 +2,9 @@
   (:require [clojure.test :refer [deftest is testing]]
             [srs.player.mf-decoder :as mf]
             [srs.publisher.dbr :as dbr]
+            [srs.publisher.dxgi-capture :as dxgi]
             [srs.publisher.mf-encoder :as enc]
+            [srs.publisher.mf-hw-encoder :as hw-enc]
             [srs.publisher.repl :as pub-repl]
             [srs.publisher.sender :as sender]
             [srs.publisher.throttle-proxy :as proxy])
@@ -169,3 +171,27 @@
         (is (= 1500 (:descend-cooldown-ms (pub-repl/abr))))
         (finally
           (pub-repl/detach!))))))
+
+(deftest gpu-zero-copy-dxgi-d3d11-nvenc-test
+  (testing "Level 2 GPU-to-GPU Zero-Copy: D3D11 VRAM BGRA -> VideoProcessor NV12 -> MFCreateDXGISurfaceBuffer -> Hardware H.264 MFT (NVENC)"
+    (with-open [arena (Arena/ofShared)]
+      (let [mf-ctx   (mf/init-mf! arena)
+            gpu-pipe (dxgi/create-gpu-pipeline! arena {:src-w 640 :src-h 360 :out-w 640 :out-h 360 :fps 30 :enable-dupl? false})
+            hw       (hw-enc/create-hw-h264-encoder! mf-ctx (:device gpu-pipe) 640 360 30 2000000)]
+        (try
+          (let [aus (loop [i 0 acc []]
+                      (if (>= i 15)
+                        acc
+                        (let [nv12-tex (dxgi/capture-gpu-nv12! gpu-pipe 0)
+                              pkts     (hw-enc/encode-gpu-texture! hw nv12-tex (* i 33))]
+                          (recur (inc i) (into acc pkts)))))
+                flvs (mapv enc/annex-b->flv-avc aus)]
+            (is (pos? (count aus)))
+            (is (some :seq-hdr flvs))
+            (is (some :keyframe? flvs))
+            (is (true? (hw-enc/set-bitrate! hw 1200000)))
+            (is (true? (hw-enc/force-keyframe! hw))))
+          (finally
+            (hw-enc/destroy-hw-h264-encoder! hw)
+            (dxgi/destroy-gpu-pipeline! gpu-pipe)
+            (mf/shutdown-mf! mf-ctx)))))))

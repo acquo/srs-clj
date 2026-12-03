@@ -226,6 +226,11 @@
       [:span.tag (or (:version summary) "connecting...")]
       [:span.tag "ClojureScript + Reagent"]]
      [:div.header-actions
+      [:a.btn
+       {:href "/whip.html"
+        :target "_blank"
+        :style {:text-decoration "none" :background "rgba(34,197,94,0.18)" :color "#4ade80" :border-color "rgba(34,197,94,0.4)"}}
+       "WHIP 瀏覽器推流"]
       (when last-updated
         [:span {:style {:font-size "0.75rem" :color "#9ca3af" :font-family "var(--mono)"}}
          (str "Updated " last-updated)])

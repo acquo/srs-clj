@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>srs-clj WebRTC WHIP Browser Publisher</title>
+<style>
+  :root {
+    --bg: #0b1020; --panel: #131a2e; --panel2: #18223a; --border: #253352;
+    --text: #e6edf7; --muted: #8ea0bf; --green: #22c55e; --cyan: #38bdf8;
+    --red: #f43f5e; --amber: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px; background: var(--bg); color: var(--text);
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; }
+  header {
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
+    border-bottom: 1px solid var(--border); padding-bottom: 14px; margin-bottom: 20px;
+  }
+  h1 { margin: 0; font-size: 22px; }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  a.nav {
+    color: var(--cyan); text-decoration: none; font-size: 13px; font-weight: 600;
+    padding: 6px 12px; border: 1px solid rgba(56,189,248,0.35); border-radius: 8px;
+  }
+  a.nav:hover { background: rgba(56,189,248,0.12); }
+  .grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 18px; }
+  @media (max-width: 820px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 18px;
+  }
+  video {
+    width: 100%; aspect-ratio: 16/9; background: #050811; border-radius: 10px;
+    border: 1px solid var(--border); display: block; object-fit: contain;
+  }
+  .field { margin-bottom: 14px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; font-weight: 600; }
+  input[type="text"], select {
+    width: 100%; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel2); color: var(--text); font-size: 13.5px;
+  }
+  input[type="range"] { width: 100%; }
+  .btns { display: flex; gap: 10px; margin-top: 14px; }
+  button {
+    flex: 1; padding: 10px 14px; border-radius: 9px; border: 1px solid transparent;
+    font-size: 14px; font-weight: 700; cursor: pointer; transition: all 0.15s;
+  }
+  .btn-start { background: var(--green); color: #052e16; }
+  .btn-start:hover { filter: brightness(1.08); }
+  .btn-start:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-stop { background: rgba(244,63,94,0.18); color: #fb7185; border-color: rgba(244,63,94,0.4); }
+  .btn-stop:disabled { opacity: 0.4; cursor: not-allowed; }
+  .stats {
+    display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-top: 14px;
+  }
+  .stat {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px;
+  }
+  .stat-k { font-size: 11px; color: var(--muted); text-transform: uppercase; }
+  .stat-v { font-size: 17px; font-weight: 700; margin-top: 2px; }
+  .badge {
+    display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
+  }
+  .b-idle { background: rgba(142,160,191,0.15); color: var(--muted); }
+  .b-live { background: rgba(34,197,94,0.18); color: var(--green); }
+  .b-err  { background: rgba(244,63,94,0.18); color: var(--red); }
+  .log {
+    margin-top: 14px; background: #0a0f1d; border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px; font-family: Consolas, monospace; font-size: 11.5px; color: #9fb0cc;
+    max-height: 150px; overflow-y: auto; white-space: pre-wrap;
+  }
+  .urls { margin-top: 12px; font-size: 12px; color: var(--muted); }
+  .urls code { color: var(--cyan); background: var(--panel2); padding: 2px 6px; border-radius: 5px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>srs-clj WebRTC WHIP Browser Publisher</h1>
+      <div class="sub">直接在瀏覽器透過 WHIP (H.264 DTLS-SRTP) 推流至 srs-clj，即時轉發給 WebRTC WHEP / HTTP-FLV / HLS / SRT / MoQ</div>
+    </div>
+    <a class="nav" href="/">← 回到 Web Console 觀看</a>
+  </header>
+
+  <div class="grid">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+        <span style="font-weight:700;font-size:14px">本地預覽 (Local Preview)</span>
+        <span id="statusBadge" class="badge b-idle">IDLE</span>
+      </div>
+      <video id="preview" autoplay muted playsinline></video>
+      <div class="urls" id="playUrls"></div>
+      <div class="log" id="logBox">Ready. Select a source and click "Start WHIP Publish".</div>
+    </div>
+
+    <div class="card">
+      <div class="field">
+        <label>推流來源 (Video Source)</label>
+        <select id="sourceSelect">
+          <option value="screen">螢幕分享 (Screen / Window — getDisplayMedia)</option>
+          <option value="webcam">攝影機 (Webcam — getUserMedia)</option>
+          <option value="canvas">動態測試畫面 (Canvas 30fps 彩色時鐘 — 免權限)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>App / Stream 名稱</label>
+        <input id="streamName" type="text" value="live/whip_live" placeholder="live/whip_live">
+      </div>
+      <div class="field">
+        <label>目標最高碼率 (Max Bitrate): <b id="brLabel" style="color:var(--cyan)">2500 kbps</b></label>
+        <input id="brRange" type="range" min="400" max="6000" step="100" value="2500">
+      </div>
+
+      <div class="btns">
+        <button id="btnStart" class="btn-start">開始 WHIP 推流</button>
+        <button id="btnStop" class="btn-stop" disabled>停止推流</button>
+      </div>
+
+      <div class="stats">
+        <div class="stat"><div class="stat-k">實際傳送碼率</div><div class="stat-v" id="stKbps">0 kbps</div></div>
+        <div class="stat"><div class="stat-k">幀率 / 解析度</div><div class="stat-v" id="stRes">-</div></div>
+        <div class="stat"><div class="stat-k">ICE / DTLS 狀態</div><div class="stat-v" id="stState">new</div></div>
+        <div class="stat"><div class="stat-k">編碼格式</div><div class="stat-v" id="stCodec">H.264</div></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const preview    = document.getElementById('preview');
+const sourceSel  = document.getElementById('sourceSelect');
+const streamIn   = document.getElementById('streamName');
+const brRange    = document.getElementById('brRange');
+const brLabel    = document.getElementById('brLabel');
+const btnStart   = document.getElementById('btnStart');
+const btnStop    = document.getElementById('btnStop');
+const badge      = document.getElementById('statusBadge');
+const logBox     = document.getElementById('logBox');
+const playUrls   = document.getElementById('playUrls');
+
+let pc = null;
+let localStream = null;
+let videoSender = null;
+let statsTimer = null;
+let canvasTimer = null;
+let lastBytes = 0, lastTs = 0;
+
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  logBox.textContent = `[${t}] ${msg}\n` + logBox.textContent;
+}
+
+function setStatus(text, cls) {
+  badge.textContent = text;
+  badge.className = 'badge ' + cls;
+}
+
+function parseAppStream() {
+  const raw = (streamIn.value || 'live/whip_live').replace(/^\/+/, '');
+  const parts = raw.split('/');
+  return parts.length >= 2 ? { app: parts[0], stream: parts.slice(1).join('/') } : { app: 'live', stream: parts[0] };
+}
+
+function createCanvasStream() {
+  const c = document.createElement('canvas');
+  c.width = 1280; c.height = 720;
+  const ctx = c.getContext('2d');
+  let frame = 0;
+  const start = performance.now();
+  function draw() {
+    frame++;
+    const t = (performance.now() - start) / 1000;
+    const grad = ctx.createLinearGradient(0, 0, c.width, c.height);
+    grad.addColorStop(0, `hsl(${(t * 25) % 360}, 65%, 22%)`);
+    grad.addColorStop(1, `hsl(${(t * 25 + 140) % 360}, 65%, 14%)`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, c.width, c.height);
+
+    // Moving bouncing box
+    const bx = 60 + Math.abs(Math.sin(t * 1.4)) * (c.width - 280);
+    const by = 180 + Math.abs(Math.cos(t * 1.1)) * (c.height - 340);
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillRect(bx, by, 160, 90);
+    ctx.fillStyle = '#0b1020';
+    ctx.font = 'bold 28px Consolas, monospace';
+    ctx.fillText('WHIP H.264', bx + 8, by + 55);
+
+    // Live millisecond clock for latency measurement
+    ctx.fillStyle = '#e6edf7';
+    ctx.font = 'bold 64px Consolas, monospace';
+    const now = new Date();
+    const clock = now.toTimeString().slice(0, 8) + '.' + String(now.getMilliseconds()).padStart(3, '0');
+    ctx.fillText('srs-clj WHIP LIVE', 48, 86);
+    ctx.fillStyle = '#22c55e';
+    ctx.fillText(clock, 48, 165);
+    ctx.fillStyle = '#9fb0cc';
+    ctx.font = '24px Consolas, monospace';
+    ctx.fillText(`Frame #${frame}  |  1280x720 @ 30fps  |  Browser -> WHIP -> srs-clj`, 48, c.height - 36);
+  }
+  draw();
+  canvasTimer = setInterval(draw, 33);
+  return c.captureStream(30);
+}
+
+async function applyBitrate(kbps) {
+  if (!videoSender) return;
+  try {
+    const params = videoSender.getParameters();
+    if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+    params.encodings[0].maxBitrate = kbps * 1000;
+    await videoSender.setParameters(params);
+    log(`Updated maxBitrate -> ${kbps} kbps`);
+  } catch (e) {
+    log('setParameters warning: ' + e.message);
+  }
+}
+
+brRange.addEventListener('input', () => {
+  brLabel.textContent = brRange.value + ' kbps';
+  applyBitrate(Number(brRange.value));
+});
+
+async function startPublish() {
+  btnStart.disabled = true;
+  setStatus('CONNECTING', 'b-idle');
+  try {
+    const mode = sourceSel.value;
+    if (mode === 'screen') {
+      localStream = await navigator.mediaDevices.getDisplayMedia({ video: { width: 1280, height: 720, frameRate: 30 }, audio: false });
+    } else if (mode === 'webcam') {
+      localStream = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720, frameRate: 30 }, audio: false });
+    } else {
+      localStream = createCanvasStream();
+    }
+    preview.srcObject = localStream;
+
+    pc = new RTCPeerConnection({ iceServers: [] });
+    const vtrack = localStream.getVideoTracks()[0];
+    const transceiver = pc.addTransceiver(vtrack, { direction: 'sendonly', streams: [localStream] });
+    videoSender = transceiver.sender;
+
+    // Prefer H.264 codec so srs-clj WHIP receives RFC 6184 H.264 directly
+    if (RTCRtpSender.getCapabilities && transceiver.setCodecPreferences) {
+      const caps = RTCRtpSender.getCapabilities('video');
+      const h264 = (caps.codecs || []).filter(c => c.mimeType.toLowerCase() === 'video/h264');
+      if (h264.length > 0) {
+        transceiver.setCodecPreferences(h264);
+        log(`Preferred H.264 (${h264.length} profiles)`);
+      }
+    }
+
+    pc.onconnectionstatechange = () => {
+      document.getElementById('stState').textContent = pc.connectionState;
+      log('PeerConnection state: ' + pc.connectionState);
+      if (pc.connectionState === 'connected') {
+        setStatus('LIVE (WHIP)', 'b-live');
+        applyBitrate(Number(brRange.value));
+      } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+        setStatus(pc.connectionState.toUpperCase(), 'b-err');
+      }
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+
+    const { app, stream } = parseAppStream();
+    const whipUrl = `${window.location.origin}/rtc/v1/whip/?app=${encodeURIComponent(app)}&stream=${encodeURIComponent(stream)}`;
+    log('POST ' + whipUrl);
+
+    const resp = await fetch(whipUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/sdp' },
+      body: offer.sdp
+    });
+    if (!resp.ok) throw new Error('WHIP HTTP ' + resp.status);
+    const answerSdp = await resp.text();
+    await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+    log('WHIP SDP Answer applied (DTLS-SRTP handshaking...)');
+
+    const cfgResp = await fetch('/api/v1/config').then(r => r.json()).catch(() => ({ data: { http_flv_port: 18080 } }));
+    const flvPort = (cfgResp.data && cfgResp.data.http_flv_port) || 18080;
+    const host = window.location.hostname;
+    playUrls.innerHTML =
+      `播放驗證： <a class="nav" style="padding:2px 8px;font-size:12px" href="/" target="_blank">開 Web Console 播 WebRTC/FLV</a> ` +
+      `或 FLV <code>http://${host}:${flvPort}/${app}/${stream}.flv</code>`;
+
+    btnStop.disabled = false;
+    lastBytes = 0; lastTs = 0;
+    statsTimer = setInterval(async () => {
+      if (!pc) return;
+      const stats = await pc.getStats();
+      stats.forEach(rep => {
+        if (rep.type === 'outbound-rtp' && rep.kind === 'video') {
+          if (lastTs > 0 && rep.timestamp > lastTs) {
+            const kbps = Math.round(((rep.bytesSent - lastBytes) * 8) / (rep.timestamp - lastTs));
+            document.getElementById('stKbps').textContent = kbps + ' kbps';
+          }
+          lastBytes = rep.bytesSent;
+          lastTs = rep.timestamp;
+          const res = (rep.frameWidth && rep.frameHeight) ? `${rep.frameWidth}x${rep.frameHeight}` : '-';
+          const fps = rep.framesPerSecond ? `${Math.round(rep.framesPerSecond)}fps` : '';
+          document.getElementById('stRes').textContent = `${res} ${fps}`.trim();
+        }
+      });
+    }, 1000);
+  } catch (e) {
+    log('ERROR: ' + e.message);
+    setStatus('ERROR', 'b-err');
+    stopPublish();
+  }
+}
+
+function stopPublish() {
+  if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
+  if (canvasTimer) { clearInterval(canvasTimer); canvasTimer = null; }
+  if (pc) { pc.close(); pc = null; }
+  if (localStream) { localStream.getTracks().forEach(t => t.stop()); localStream = null; }
+  videoSender = null;
+  preview.srcObject = null;
+  btnStart.disabled = false;
+  btnStop.disabled = true;
+  setStatus('IDLE', 'b-idle');
+  document.getElementById('stKbps').textContent = '0 kbps';
+  document.getElementById('stState').textContent = 'closed';
+  log('Stopped WHIP publish.');
+}
+
+btnStart.addEventListener('click', startPublish);
+btnStop.addEventListener('click', stopPublish);
+</script>
+</body>
+</html>

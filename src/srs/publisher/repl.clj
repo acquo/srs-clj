@@ -11,6 +11,7 @@
   (:require [nrepl.server :as nrepl-srv]
             [srs.publisher.dbr :as dbr]
             [srs.publisher.mf-encoder :as enc]
+            [srs.publisher.mf-hw-encoder :as hw-enc]
             [srs.publisher.sender :as sender]
             [srs.publisher.throttle-proxy :as proxy]))
 
@@ -137,7 +138,10 @@
   (if-let [{:keys [dbr-atom encoder]} @live-session]
     (let [b   (long bps)
           old (long (:current-bitrate @dbr-atom))
-          ok? (if encoder (enc/set-bitrate! encoder b) true)]
+          ok? (cond
+                (nil? encoder)     true
+                (:dxgi-mgr encoder) (hw-enc/set-bitrate! encoder b)
+                :else              (enc/set-bitrate! encoder b))]
       (swap! dbr-atom assoc :current-bitrate b :last-change-ms (System/currentTimeMillis))
       (record-event! {:type :nrepl-bitrate :from (quot old 1000) :to (quot b 1000) :applied ok?})
       {:ok ok? :prev-kbps (quot old 1000) :target-kbps (quot b 1000)})
@@ -147,7 +151,10 @@
   "Immediately trigger an IDR keyframe on the live H.264 encoder via ICodecAPI."
   []
   (if-let [{:keys [encoder]} @live-session]
-    (let [ok? (if encoder (enc/force-keyframe! encoder) true)]
+    (let [ok? (cond
+                (nil? encoder)     true
+                (:dxgi-mgr encoder) (hw-enc/force-keyframe! encoder)
+                :else              (enc/force-keyframe! encoder))]
       (record-event! {:type :nrepl-force-idr :applied ok?})
       {:ok ok?})
     {:ok false :error :no-active-publisher}))

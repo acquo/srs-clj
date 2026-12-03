@@ -120,6 +120,8 @@
   (atom {:frame-nalus []
          :fu-buf      (ByteArrayOutputStream.)
          :in-fu?      false
+         :sps         nil
+         :pps         nil
          :sent-seq?   false
          :base-ts90   nil}))
 
@@ -195,6 +197,19 @@
                     base   (or (:base-ts90 st) (do (swap! depack assoc :base-ts90 ts90) ts90))
                     rel-ms (max 0 (quot (bit-and 0xFFFFFFFF (- ts90 (long base))) 90))
                     bos    (ByteArrayOutputStream.)]
+                ;; Cache SPS (type 7) and PPS (type 8) across RTP packets in case browser sends them separately
+                (doseq [^bytes nalu nalus]
+                  (when (pos? (alength nalu))
+                    (let [nt (bit-and 0x1F (long (aget nalu 0)))]
+                      (cond
+                        (= nt 7) (swap! depack assoc :sps nalu)
+                        (= nt 8) (swap! depack assoc :pps nalu)))))
+                (let [cur-st @depack]
+                  (when (and (:sps cur-st) (:pps cur-st) (not (:sent-seq? cur-st)))
+                    (.write bos (byte-array [0 0 0 1]) 0 4)
+                    (.write bos ^bytes (:sps cur-st) 0 (alength ^bytes (:sps cur-st)))
+                    (.write bos (byte-array [0 0 0 1]) 0 4)
+                    (.write bos ^bytes (:pps cur-st) 0 (alength ^bytes (:pps cur-st)))))
                 (doseq [^bytes nalu nalus]
                   (.write bos (byte-array [0 0 0 1]) 0 4)
                   (.write bos nalu 0 (alength nalu)))
