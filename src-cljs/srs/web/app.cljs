@@ -51,7 +51,8 @@
   (let [base (media-base-url)]
     (case protocol
       :flv (str base "/" app "/" name ".flv")
-      :hls (str base "/" app "/" name ".m3u8"))))
+      :hls (str base "/" app "/" name ".m3u8")
+      :rtc (str (.-origin js/window.location) "/rtc/v1/whep/?app=" app "&stream=" name))))
 
 (defn destroy-player!
   []
@@ -64,10 +65,12 @@
                (.detachMediaElement instance)
                (.destroy instance))
         :hls (.destroy instance)
+        :rtc (.close instance)
         nil)
       (catch :default _ nil))
     (reset! player-handle nil))
   (when-let [v @video-el]
+    (set! (.-srcObject v) nil)
     (set! (.-src v) ""))
   (swap! state assoc :playing? false))
 
@@ -133,7 +136,34 @@
                 (.catch (fn [e] (swap! state assoc :player-error (str e))))))
 
           :else
-          (swap! state assoc :player-error "HLS is not supported in this browser."))))))
+          (swap! state assoc :player-error "HLS is not supported in this browser."))
+
+        :rtc
+        (let [pc (js/RTCPeerConnection. #js {:iceServers #js []})]
+          (.addTransceiver pc "video" #js {:direction "recvonly"})
+          (set! (.-ontrack pc)
+                (fn [ev]
+                  (let [ms (or (aget (.-streams ev) 0) (js/MediaStream. #js [(.-track ev)]))]
+                    (set! (.-srcObject v) ms)
+                    (-> (.play v)
+                        (.then #(swap! state assoc :playing? true))
+                        (.catch (fn [e] (swap! state assoc :player-error (str "WebRTC play error: " e))))))))
+          (reset! player-handle {:type :rtc :instance pc})
+          (-> (.createOffer pc)
+              (.then (fn [offer]
+                       (.then (.setLocalDescription pc offer) (constantly offer))))
+              (.then (fn [offer]
+                       (js/fetch url #js {:method "POST"
+                                          :headers #js {"Content-Type" "application/sdp"}
+                                          :body (.-sdp offer)})))
+              (.then (fn [resp]
+                       (if (.-ok resp)
+                         (.text resp)
+                         (throw (js/Error. (str "WHEP HTTP " (.-status resp)))))))
+              (.then (fn [answer-sdp]
+                       (.setRemoteDescription pc #js {:type "answer" :sdp answer-sdp})))
+              (.catch (fn [e]
+                        (swap! state assoc :player-error (str "WebRTC WHEP error: " e))))))))))
 
 (defn- fetch-json!
   [path on-ok]
@@ -314,6 +344,10 @@
                [:button.btn.sm.primary
                 {:on-click #(start-player! s :flv)}
                 "FLV"]
+               [:button.btn.sm
+                {:style {:background "rgba(34,197,94,0.18)" :color "#4ade80" :border-color "rgba(34,197,94,0.4)"}
+                 :on-click #(start-player! s :rtc)}
+                "WebRTC"]
                [:button.btn.sm
                 {:on-click #(start-player! s :hls)}
                 "HLS"]

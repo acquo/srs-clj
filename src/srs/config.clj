@@ -9,6 +9,8 @@
    :http-flv-host     "0.0.0.0"
    :http-flv-port     8080
    :srt-port          10080
+   :rtc-port          8000
+   :rtc-candidate-ip  "127.0.0.1"
    :hls-enabled?       true
    :hls-fragment-ms    2000
    :hls-window-size    5
@@ -47,6 +49,9 @@
           "--http-flv-host"     (recur (assoc cfg :http-flv-host (first more)) (rest more))
           "--srt-port"          (recur (assoc cfg :srt-port (parse-long (first more))) (rest more))
           "--no-srt"            (recur (assoc cfg :srt-port 0) more)
+          "--rtc-port"          (recur (assoc cfg :rtc-port (parse-long (first more))) (rest more))
+          "--rtc-ip"            (recur (assoc cfg :rtc-candidate-ip (first more)) (rest more))
+          "--no-rtc"            (recur (assoc cfg :rtc-port -1) more)
           "--no-hls"            (recur (assoc cfg :hls-enabled? false) more)
           "--hls-fragment-ms"   (recur (assoc cfg :hls-fragment-ms (parse-long (first more))) (rest more))
           "--hls-window"        (recur (assoc cfg :hls-window-size (parse-long (first more))) (rest more))

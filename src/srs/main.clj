@@ -6,6 +6,7 @@
             [srs.http.api :as http-api]
             [srs.http.flv :as http-flv]
             [srs.repl :as srs-repl]
+            [srs.rtc.server :as rtc-server]
             [srs.rtmp.server :as rtmp-server]
             [srs.srt.server :as srt-server])
   (:gen-class))
@@ -19,23 +20,27 @@
         _          (reset! (:rtmp-port h) (:port rtmp))
         flv        (http-flv/start-flv-server! h cfg)
         srt        (srt-server/start-srt-server! h cfg)
+        rtc        (rtc-server/start-rtc-server! h cfg)
         nrepl      (when (:nrepl-enabled? cfg)
                      (srs-repl/start-nrepl! cfg))
         _          (reset! ports-atom {:rtmp     (:port rtmp)
                                        :http-flv (:port flv)
                                        :srt      (:port srt)
+                                       :rtc      (:port rtc)
                                        :nrepl    (:port nrepl)})
-        api        (http-api/start-api! h cfg ports-atom)
+        api        (http-api/start-api! h cfg ports-atom rtc)
         sys        {:config cfg
                     :hub    h
                     :rtmp   rtmp
                     :flv    flv
                     :srt    srt
+                    :rtc    rtc
                     :api    api
                     :nrepl  nrepl
                     :stop!  (fn []
                               (tx/stop-all! (:transcoder h))
                               (when nrepl ((:stop! nrepl)))
+                              (when rtc ((:stop! rtc)))
                               (when srt ((:stop! srt)))
                               ((:stop! flv))
                               ((:stop! rtmp))
@@ -53,6 +58,8 @@
     (println (str "  RTMP listen : rtmp://" (:rtmp-host cfg) ":" (:port (:rtmp sys)) "/live/<stream>"))
     (when-let [s (:srt sys)]
       (println (str "  SRT listen  : srt://127.0.0.1:" (:port s) "?streamid=#!::r=live/<stream>,m=publish")))
+    (when-let [r (:rtc sys)]
+      (println (str "  WebRTC UDP  : udp://" (:candidate-ip r) ":" (:port r) " (WHEP: POST /rtc/v1/whep/?app=live&stream=<stream>)")))
     (println (str "  HTTP-FLV    : http://" (:http-flv-host cfg) ":" (:port (:flv sys)) "/live/<stream>.flv"))
     (println (str "  HLS         : http://" (:http-flv-host cfg) ":" (:port (:flv sys)) "/live/<stream>.m3u8"))
     (println (str "  HTTP API    : http://" (:http-api-host cfg) ":" (:port (:api sys)) "/api/v1/streams"))
