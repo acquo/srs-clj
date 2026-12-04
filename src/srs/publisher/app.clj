@@ -22,6 +22,7 @@
             [srs.publisher.throttle-proxy :as throttle-proxy]
             [srs.rtmp.client :as rtmp]
             [srs.rtmp.protocol :as proto]
+            [srs.rtmp.quic-client :as rtmp-quic]
             [srs.srt.client :as srt-client])
   (:import [java.lang.foreign Arena])
   (:gen-class))
@@ -85,7 +86,10 @@
         nrepl-srv (pub-repl/start-nrepl! nrepl-port)
         is-srt?   (str/starts-with? (str url) "srt://")
         is-moq?   (str/starts-with? (str url) "moq://")
-        t-proxy   (when (and (not is-srt?) (not is-moq?) throttle-kbps (pos? (long throttle-kbps)))
+        is-rtmpq? (or (str/starts-with? (str url) "rtmpq://")
+                      (str/starts-with? (str url) "quic://"))
+        is-quic?  (or is-moq? is-rtmpq?)
+        t-proxy   (when (and (not is-srt?) (not is-quic?) throttle-kbps (pos? (long throttle-kbps)))
                     (let [u (rtmp/parse-rtmp-url url)
                           p (throttle-proxy/start-proxy! 0 (:host u) (:port u) (* (long throttle-kbps) 1000))]
                       (println (format "[THROTTLE] Built-in TCP weak-network proxy active (initial=%d kbps; tune via nREPL (srs.publisher.repl/throttle! bps))"
@@ -96,9 +100,10 @@
                       (str "rtmp://127.0.0.1:" (:port t-proxy) "/" (:app u) "/" (:stream-key u)))
                     url)
         client    (cond
-                    is-srt? (srt-client/connect-publish! conn-url)
-                    is-moq? (moq-client/connect-publish! conn-url)
-                    :else   (rtmp/connect-publish! conn-url))]
+                    is-srt?   (srt-client/connect-publish! conn-url)
+                    is-moq?   (moq-client/connect-publish! conn-url)
+                    is-rtmpq? (rtmp-quic/connect-publish! conn-url)
+                    :else     (rtmp/connect-publish! conn-url))]
     (with-open [arena (Arena/ofShared)]
       (let [mf-ctx   (mf/init-mf! arena)
             gpu-pipe (when zero-copy?
@@ -123,14 +128,15 @@
             dbr-atom (atom (dbr/create-controller {:strategy            strat
                                                    :min-bitrate         min-br-l
                                                    :max-bitrate         br-l
-                                                   :descend-cooldown-ms 2000
-                                                   :ascend-interval-ms  4000}))
+                                                   :descend-keep-ratio  (if is-quic? 0.78 0.60)
+                                                   :descend-cooldown-ms (if is-quic? 1200 2000)
+                                                   :ascend-interval-ms  (if is-quic? 2500 4000)}))
             async-tx (sender/start-async-sender!
                       client
                       {:max-frames          (max 30 (* 2 fps-l))
                        :max-bytes           (* 1024 1024)
-                       :congestion-queue-ms 300
-                       :congestion-send-ms  100
+                       :congestion-queue-ms (if is-quic? 180 300)
+                       :congestion-send-ms  (if is-quic? 60 100)
                        :on-need-keyframe!   (fn []
                                               (force-k!)
                                               (pub-repl/record-event! {:type :whole-gop-drop})
@@ -239,11 +245,15 @@
                                                (:tx-kbps tel) (:dropped-gops tel) ok?))))))
                       (when (>= (- now-ms ^long @last-log) 2000)
                         (vreset! last-log now-ms)
-                        (println (format "[STAT:%s] target=%d kbps | tx=%d kbps | q=%df (%dms) | sent=%d | dropGOP=%d"
-                                         (name (:strategy @dbr-atom))
-                                         (quot (long (:current-bitrate @dbr-atom)) 1000)
-                                         (:tx-kbps tel) (:queue-frames tel) (:queue-age-ms tel)
-                                         (:sent-frames tel) (:dropped-gops tel))))
+                        (let [qs (when-let [f (:quic-stats client)] (f))]
+                          (println (str (format "[STAT:%s] target=%d kbps | tx=%d kbps | q=%df (%dms) | sent=%d | dropGOP=%d"
+                                                (name (:strategy @dbr-atom))
+                                                (quot (long (:current-bitrate @dbr-atom)) 1000)
+                                                (:tx-kbps tel) (:queue-frames tel) (:queue-age-ms tel)
+                                                (:sent-frames tel) (:dropped-gops tel))
+                                        (when qs
+                                          (format " | QUIC rtt=%dms lost=%d"
+                                                  (long (:smoothed-rtt-ms qs)) (long (:packets-lost qs))))))))
                       (let [elapsed-ms (quot (- (System/nanoTime) start-ns) 1000000)
                             next-ms    (* (inc idx) frame-ms)
                             sleep-ms   (- next-ms elapsed-ms)]

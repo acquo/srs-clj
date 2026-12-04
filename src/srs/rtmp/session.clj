@@ -177,12 +177,10 @@
       ;; Ignore unknown commands gracefully
       nil)))
 
-(defn handle-connection!
-  "Handle a single accepted RTMP client socket lifecycle."
-  [hub config ^Socket socket]
-  (let [remote-ip    (.getHostAddress (.getInetAddress socket))
-        remote-port  (.getPort socket)
-        client-id    (hub/register-client! hub {:ip remote-ip :port remote-port})
+(defn handle-stream!
+  "Handle an RTMP 1.0 session over any bidirectional InputStream/OutputStream (TCP Socket OR QUIC QuicStream!)."
+  [hub config remote-ip remote-port ^java.io.InputStream raw-in ^java.io.OutputStream raw-out close-fn!]
+  (let [client-id    (hub/register-client! hub {:ip remote-ip :port remote-port})
         reader-state (chunk/create-reader-state)
         writer-state (chunk/create-writer-state)
         write-lock   (Object.)
@@ -198,9 +196,8 @@
                             :player-thread   nil
                             :running?        true})]
     (try
-      (.setTcpNoDelay socket true)
-      (let [in  (DataInputStream. (BufferedInputStream. (.getInputStream socket) 65536))
-            out (DataOutputStream. (BufferedOutputStream. (.getOutputStream socket) 65536))]
+      (let [in  (DataInputStream. (BufferedInputStream. raw-in 65536))
+            out (DataOutputStream. (BufferedOutputStream. raw-out 65536))]
         (handshake/server-handshake! in out)
         (loop []
           (when (:running? @session-atom)
@@ -254,4 +251,15 @@
         (swap! session-atom assoc :running? false)
         (stop-role! hub client-id session-atom)
         (hub/unregister-client! hub client-id)
-        (try (.close socket) (catch Exception _ nil))))))
+        (when close-fn! (try (close-fn!) (catch Exception _ nil)))))))
+
+(defn handle-connection!
+  "Handle a single accepted RTMP TCP client socket lifecycle."
+  [hub config ^Socket socket]
+  (try (.setTcpNoDelay socket true) (catch Exception _ nil))
+  (handle-stream! hub config
+                  (.getHostAddress (.getInetAddress socket))
+                  (.getPort socket)
+                  (.getInputStream socket)
+                  (.getOutputStream socket)
+                  #(.close socket)))

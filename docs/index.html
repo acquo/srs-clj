@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>srs-clj 實驗報告總覽</title>
+  <style>
+    :root { --bg: #0b0e14; --card: #141923; --border: #1e293b; --accent: #38bdf8; --text: #e2e8f0; --muted: #94a3b8; }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
+    .wrap { max-width: 760px; width: 100%; }
+    h1 { font-size: 28px; color: var(--accent); margin-bottom: 8px; }
+    p.sub { color: var(--muted); margin-bottom: 28px; line-height: 1.6; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+    a.card { display: block; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; text-decoration: none; color: inherit; transition: border-color 0.15s, transform 0.15s; }
+    a.card:hover { border-color: var(--accent); transform: translateY(-2px); }
+    .tag { display: inline-block; font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 999px; background: rgba(56,189,248,0.15); color: var(--accent); margin-bottom: 10px; }
+    h2 { font-size: 18px; margin-bottom: 8px; }
+    .desc { font-size: 13px; color: var(--muted); line-height: 1.6; }
+    footer { margin-top: 28px; font-size: 12px; color: var(--muted); text-align: center; }
+    footer a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>⚡ srs-clj 串流實驗報告</h1>
+    <p class="sub">Pure Clojure (Java 21 + Virtual Threads + FFM) 弱網動態碼率（DBR）與 Whole-GOP Drop 互動式實驗報告，部署於 Cloudflare Workers。</p>
+    <div class="grid">
+      <a class="card" href="./http-flv-ses-vs-ces-report.html">
+        <span class="tag">NEW · SIGCOMM ’26</span>
+        <h2>HTTP-FLV 拉流 ABR：抖音 SES vs 騰訊 CES vs 快手 LAS</h2>
+        <p class="desc">深入拆解單流原地換源（SES）與 Bounded Send Buffer 如何消滅雙流搶頻寬，附四大流派對比與 4 組弱網實測曲線。</p>
+      </a>
+      <a class="card" href="./abr-hls-dash-report.html">
+        <span class="tag">NEW · 拉流 ABR</span>
+        <h2>HLS / DASH 拉流 ABR 演算法對比報告</h2>
+        <p class="desc">Throughput-EWMA、BOLA（dash.js 預設）與 FastMPC（SIGCOMM 經典）在 5 種下行弱網場景下的畫質、Buffer、卡頓與 QoE 總分對決。</p>
+      </a>
+      <a class="card" href="./dbr-scenario-matrix-report.html">
+        <span class="tag">推薦 · 完整矩陣</span>
+        <h2>DBR 多策略 × 弱網場景矩陣報告</h2>
+        <p class="desc">5 種 ABR 演算法（Hybrid / AIMD / Logarithmic / Ladder / Off）在多組弱網限速場景下的互動式曲線對比與延遲分析。</p>
+      </a>
+      <a class="card" href="./dbr-benchmark-report.html">
+        <span class="tag">基準測試</span>
+        <h2>DBR + Whole-GOP Drop 基準報告</h2>
+        <p class="desc">弱網擁塞觸發降碼率、Whole-GOP 整組丟幀與 Force-IDR 恢復時間的實測基準數據。</p>
+      </a>
+    </div>
+    <footer>Powered by <a href="https://github.com/acquo/srs-clj" target="_blank">acquo/srs-clj</a> · Cloudflare Workers Static Assets</footer>
+  </div>
+</body>
+</html>

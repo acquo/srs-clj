@@ -8,6 +8,7 @@
             [srs.moq.server :as moq-server]
             [srs.repl :as srs-repl]
             [srs.rtc.server :as rtc-server]
+            [srs.rtmp.quic-server :as rtmp-quic-server]
             [srs.rtmp.server :as rtmp-server]
             [srs.srt.server :as srt-server])
   (:gen-class))
@@ -23,28 +24,33 @@
         srt        (srt-server/start-srt-server! h cfg)
         rtc        (rtc-server/start-rtc-server! h cfg)
         moq        (moq-server/start-moq-server! h cfg)
+        rtmp-quic  (when (and (:rtmp-quic-port cfg) (>= (long (:rtmp-quic-port cfg)) 0))
+                     (rtmp-quic-server/start-server! h cfg (:rtmp-quic-port cfg)))
         nrepl      (when (:nrepl-enabled? cfg)
                      (srs-repl/start-nrepl! cfg))
-        _          (reset! ports-atom {:rtmp     (:port rtmp)
-                                       :http-flv (:port flv)
-                                       :srt      (:port srt)
-                                       :rtc      (:port rtc)
-                                       :moq      (:port moq)
-                                       :nrepl    (:port nrepl)})
+        _          (reset! ports-atom {:rtmp      (:port rtmp)
+                                       :rtmp-quic (:port rtmp-quic)
+                                       :http-flv  (:port flv)
+                                       :srt       (:port srt)
+                                       :rtc       (:port rtc)
+                                       :moq       (:port moq)
+                                       :nrepl     (:port nrepl)})
         api        (http-api/start-api! h cfg ports-atom rtc)
-        sys        {:config cfg
-                    :hub    h
-                    :rtmp   rtmp
-                    :flv    flv
-                    :srt    srt
-                    :rtc    rtc
-                    :moq    moq
-                    :api    api
-                    :nrepl  nrepl
-                    :stop!  (fn []
-                              (tx/stop-all! (:transcoder h))
-                              (when nrepl ((:stop! nrepl)))
-                              (when moq ((:stop! moq)))
+        sys        {:config    cfg
+                    :hub       h
+                    :rtmp      rtmp
+                    :rtmp-quic rtmp-quic
+                    :flv       flv
+                    :srt       srt
+                    :rtc       rtc
+                    :moq       moq
+                    :api       api
+                    :nrepl     nrepl
+                    :stop!     (fn []
+                                 (tx/stop-all! (:transcoder h))
+                                 (when nrepl ((:stop! nrepl)))
+                                 (when rtmp-quic ((:stop! rtmp-quic)))
+                                 (when moq ((:stop! moq)))
                               (when rtc ((:stop! rtc)))
                               (when srt ((:stop! srt)))
                               ((:stop! flv))
@@ -67,6 +73,8 @@
       (println (str "  WebRTC UDP  : udp://" (:candidate-ip r) ":" (:port r) " (WHEP: POST /rtc/v1/whep/?app=live&stream=<stream>)")))
     (when-let [m (:moq sys)]
       (println (str "  MoQ QUIC    : moq://127.0.0.1:" (:port m) "/live/<stream> (ALPN moq-00, 1 QUIC stream/GOP)")))
+    (when-let [rq (:rtmp-quic sys)]
+      (println (str "  RTMP-QUIC   : rtmpq://127.0.0.1:" (:port rq) "/live/<stream> (ALPN rtmp, Tencent-style QUIC ingest)")))
     (println (str "  HTTP-FLV    : http://" (:http-flv-host cfg) ":" (:port (:flv sys)) "/live/<stream>.flv"))
     (println (str "  HLS         : http://" (:http-flv-host cfg) ":" (:port (:flv sys)) "/live/<stream>.m3u8"))
     (println (str "  HTTP API    : http://" (:http-api-host cfg) ":" (:port (:api sys)) "/api/v1/streams"))

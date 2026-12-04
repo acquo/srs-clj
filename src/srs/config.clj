@@ -12,6 +12,7 @@
    :rtc-port          8000
    :rtc-candidate-ip  "127.0.0.1"
    :moq-port          4443
+   :rtmp-quic-port    4444
    :hls-enabled?       true
    :hls-fragment-ms    2000
    :hls-window-size    5
@@ -55,6 +56,8 @@
           "--no-rtc"            (recur (assoc cfg :rtc-port -1) more)
           "--moq-port"          (recur (assoc cfg :moq-port (parse-long (first more))) (rest more))
           "--no-moq"            (recur (assoc cfg :moq-port -1) more)
+          "--rtmp-quic-port"    (recur (assoc cfg :rtmp-quic-port (parse-long (first more))) (rest more))
+          "--no-rtmp-quic"      (recur (assoc cfg :rtmp-quic-port -1) more)
           "--no-hls"            (recur (assoc cfg :hls-enabled? false) more)
           "--hls-fragment-ms"   (recur (assoc cfg :hls-fragment-ms (parse-long (first more))) (rest more))
           "--hls-window"        (recur (assoc cfg :hls-window-size (parse-long (first more))) (rest more))
